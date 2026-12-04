@@ -1,0 +1,131 @@
+# Architecture Decision Records (ADRs)
+
+Format: **Context → Options → Decision → Consequences**. Newest at the bottom. Never delete an ADR; supersede it.
+
+---
+
+## ADR-001: Microservices over modular monolith
+
+**Context.** Learning goal is distributed systems. A monolith would hide exactly the problems we want to practise.
+**Options.** Modular monolith; microservices; "distributed monolith" (services sharing a DB).
+**Decision.** Microservices with strict database-per-service.
+**Consequences.** We must build sagas, outbox, idempotency, tracing. Operational cost is high. We accept this because
+it is the curriculum. We will keep the service count at 11 and resist further splitting.
+
+## ADR-002: Node.js + TypeScript + Express
+
+**Context.** Existing MERN skills; want to go deep, not wide.
+**Options.** Express; Fastify (faster, schema-first); NestJS (opinionated, heavy DI).
+**Decision.** Express with TypeScript, strict mode, and a thin shared `common` package.
+**Consequences.** We hand-roll structure (routes/controllers/services/repositories). We learn *why* frameworks exist.
+Fastify would be ~2× throughput on hello-world; irrelevant at our scale where DB and network dominate.
+
+## ADR-003: PostgreSQL as the default database
+
+**Context.** Orders, payments, menus are relational, need constraints, transactions, and joins.
+**Options.** PostgreSQL; MongoDB (familiar); MySQL.
+**Decision.** PostgreSQL for every service except Notification.
+**Why not MongoDB.** Multi-document transactions exist but are slower and awkward; no foreign keys; schema drift is
+the default failure mode. `payments.order_id UNIQUE` is a one-line idempotency guarantee in PostgreSQL. Also:
+`tsvector` full-text search, `jsonb` for snapshots, mature CDC via Debezium (logical replication).
+**Consequences.** We must learn SQL properly: indexes, EXPLAIN ANALYZE, connection pooling, migrations.
+
+## ADR-004: MongoDB only for the Notification log
+
+**Context.** Notification records are heterogeneous, append-only, high-volume, TTL-expiring, never joined.
+**Decision.** MongoDB with a TTL index.
+**Consequences.** One more container. A clean example of "right tool for the data shape" rather than tribalism.
+
+## ADR-005: Prisma ORM
+
+**Options.** Prisma (schema-first, generated types, great migrations, familiar to Mongoose users); Drizzle
+(SQL-first, lighter, closer to raw SQL); Knex/raw `pg`.
+**Decision.** Prisma. Migrations and type safety matter more than the thin runtime overhead.
+**Consequences.** For hot paths and tricky queries (search, outbox polling with `FOR UPDATE SKIP LOCKED`) we will
+drop to `prisma.$queryRaw`. That is intentional: you learn when ORMs stop helping.
+
+## ADR-006: Zod for validation
+
+**Options.** Zod; Joi; class-validator.
+**Decision.** Zod. Schemas double as TypeScript types; the same schemas validate env vars, HTTP bodies, and Kafka
+event payloads (`packages/event-contracts`).
+
+## ADR-007: Apache Kafka over RabbitMQ
+
+**Context.** Events must be durable, replayable, ordered per order, consumed by multiple independent groups.
+**Options.** Kafka; RabbitMQ; Redis Streams; NATS JetStream.
+**Decision.** Kafka (KRaft mode, no ZooKeeper).
+**Why not RabbitMQ.** RabbitMQ is a smart broker / dumb consumer queue: once a message is acked it is gone, and
+fan-out to N consumers means N queues. Kafka is a dumb broker / smart consumer log: the same event is read by Order,
+Restaurant, Notification independently, offsets let a crashed consumer resume, and we can *replay* history to rebuild
+the Search read model. RabbitMQ wins for complex routing and per-message TTL/priority; we do not need those.
+**Consequences.** Heavier to run; partitions and consumer groups must be understood, not ignored. Exactly what we want.
+
+## ADR-008: Redis for cache, carts, rate limits, locks, pub/sub, geo
+
+**Options.** In-process memory cache; Redis; Memcached.
+**Decision.** Redis.
+**Why not in-memory.** With N gateway instances, an in-memory rate limiter lets a client do N× the limit. Carts in
+memory die with the process. Pub/Sub across instances needs a shared broker. Redis gives shared state with sub-ms
+latency. Memcached has no data structures (no sorted sets for sliding windows, no GEO).
+**Consequences.** Redis becomes a dependency to protect: every usage documents its "Redis is down" behaviour.
+
+## ADR-009: Nginx at the edge, custom Express API Gateway behind it
+
+**Options.** Nginx only (with Lua/njs for JWT); Kong/Traefik/Envoy; Node reverse proxy only; both layers.
+**Decision.** Both. Nginx does L7 routing, TLS, load balancing, WebSocket upgrade, request limits. Gateway does
+JWT, RBAC, rate limiting, header enrichment, WebSocket hub.
+**Why not Node for the edge.** Nginx is C, event-driven, handles tens of thousands of connections per core, and has
+battle-tested TLS and buffering. A Node proxy would be the first thing to fall over in a spike.
+**Why not Kong.** It would hide the logic we want to learn. We may compare with Kong in Phase 12.
+**Consequences.** Two hops before any service. ~1 ms extra. Acceptable.
+
+## ADR-010: JWT with RS256, short access tokens, rotating refresh tokens in HTTP-only cookies
+
+**Options.** Sessions in Redis; HS256 JWT (shared secret); RS256 JWT (public/private key).
+**Decision.** RS256. Auth Service holds the private key; gateway fetches the public key (JWKS) and verifies locally.
+**Consequences.** Auth Service downtime does not break existing sessions. Revocation needs a Redis denylist of
+`jti` for the access-token lifetime (15 min). Refresh tokens are opaque, stored hashed, rotated on use, with reuse
+detection.
+
+## ADR-011: Transactional Outbox + idempotent consumers for at-least-once delivery
+
+**Context.** The dual-write problem: writing to PostgreSQL and publishing to Kafka cannot be made atomic directly.
+**Options.** Publish-then-write; write-then-publish; outbox (poll); outbox (CDC/Debezium); Kafka transactions.
+**Decision.** Outbox table written in the same DB transaction; a relay publishes it. Start with polling
+(`FOR UPDATE SKIP LOCKED`), upgrade to Debezium CDC in Phase 6. Consumers are idempotent via a `processed_events`
+table.
+**Consequences.** Delivery guarantee is at-least-once; effectively-once is achieved by idempotent consumers.
+Exactly-once is discussed but not pursued (Kafka EOS only covers Kafka→Kafka).
+
+## ADR-012: Choreography saga with compensation
+
+See [order-lifecycle.md](../architecture/order-lifecycle.md#4-saga-style). Decision: choreography. Revisit in Phase 9.
+
+## ADR-013: Pino over Winston
+
+**Decision.** Pino: JSON by default, ~5× faster, child loggers for trace-id binding, pretty-print only in dev.
+
+## ADR-014: Vitest + Supertest; k6 for load
+
+**Decision.** Vitest (native ESM/TS, fast watch). Supertest for HTTP integration. k6 for load tests because it
+scripts in JS and reports p95/p99 cleanly.
+
+## ADR-015: pnpm workspaces monorepo
+
+**Options.** npm workspaces; pnpm workspaces; Turborepo/Nx on top.
+**Decision.** pnpm workspaces (strict, fast, disk-efficient). Add Turborepo only if build times hurt.
+**Consequences.** Each service has its own `package.json` and Dockerfile; shared code lives in `packages/*` and is
+built into each image (no runtime coupling between services).
+
+## ADR-016: PostgreSQL full-text search first, Elasticsearch later (optional)
+
+**Decision.** Search Service uses its own PostgreSQL read model with `tsvector` + GIN + `earthdistance`. This
+teaches CQRS without another heavy cluster. Elasticsearch/OpenSearch is a Phase 12 discussion: when relevance ranking,
+fuzzy matching, and facets outgrow PostgreSQL.
+
+## ADR-017: Frontend stack
+
+**Decision.** React + TypeScript + Vite + React Router + TanStack Query + Tailwind. TanStack Query over Redux
+Toolkit because 90% of frontend state here is server state (orders, menus) and Query handles caching, polling, and
+invalidation natively. ~15% of effort goes here.

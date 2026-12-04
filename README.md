@@ -1,0 +1,66 @@
+# FoodFlow
+
+A production-grade, event-driven food delivery platform (think Swiggy / Zomato / Uber Eats) built as a
+learning vehicle for backend engineering and distributed systems.
+
+> Status: **Phase 1 – Architecture & Planning** (no implementation code yet)
+
+## Why this project exists
+
+The goal is not "an app". The goal is to understand, by building:
+
+- **WHY** we introduce each component (Kafka, Redis, Nginx, API Gateway, Saga, Outbox, ...)
+- **HOW** it works internally
+- **WHEN** it is the right tool (and when it is not)
+- **WHAT HAPPENS WHEN IT FAILS** and how the system recovers
+
+## Documentation map
+
+| Document | Purpose |
+|---|---|
+| [docs/architecture/system-overview.md](docs/architecture/system-overview.md) | Requirements, actors, NFRs, capacity estimation, high-level design |
+| [docs/architecture/service-responsibilities.md](docs/architecture/service-responsibilities.md) | One section per microservice: responsibility, DB, APIs, events, Redis, failures, scaling |
+| [docs/architecture/order-lifecycle.md](docs/architecture/order-lifecycle.md) | The complete order state machine and the event flow behind it |
+| [docs/architecture/communication.md](docs/architecture/communication.md) | Sync vs async rules, who talks to whom, and why |
+| [docs/decisions/architecture-decision-records.md](docs/decisions/architecture-decision-records.md) | Every technology choice with the alternatives and trade-offs |
+| [docs/roadmap.md](docs/roadmap.md) | The 12-phase development roadmap with milestones |
+| [docs/diagrams/](docs/diagrams/) | Mermaid diagrams (render in VS Code with a Mermaid preview extension or on GitHub) |
+| [docs/learning-notes/concepts.md](docs/learning-notes/concepts.md) | Running glossary of concepts as we implement them |
+
+## Planned repository layout
+
+```
+foodflow/
+  apps/frontend/                 React + TypeScript + Vite
+  services/
+    api-gateway/                 Auth verification, rate limiting, routing
+    auth-service/                Credentials, JWT issuing, refresh tokens, RBAC
+    user-service/                Profiles, addresses
+    restaurant-service/          Restaurants, owners, operating hours
+    menu-service/                Menu items, categories, availability, prices
+    cart-service/                Carts (Redis-backed)
+    order-service/               Order lifecycle, saga state, outbox
+    payment-service/             Mock PSP integration, idempotent charges, refunds
+    delivery-service/            Partner assignment, location tracking
+    notification-service/        Email / simulated push, notification log (MongoDB)
+    search-service/              Read-optimised search index (CQRS read model)
+  packages/
+    common/                      Errors, middleware, http client, utils
+    config/                      Env parsing & validation (zod)
+    logger/                      Pino logger with trace-id correlation
+    event-contracts/             Versioned Kafka event schemas (zod) + topic names
+    shared-types/                DTOs shared between frontend and gateway
+  infrastructure/
+    docker/  nginx/  kafka/  redis/  postgres/  monitoring/
+  docs/
+  scripts/
+  docker-compose.yml
+```
+
+## Tech stack (summary)
+
+Node.js 22 · TypeScript · Express · Zod · PostgreSQL · Prisma · MongoDB (notification log only) · Redis ·
+Apache Kafka (KRaft) · Docker Compose · Nginx · Pino · Prometheus · Grafana · OpenTelemetry · Vitest ·
+Supertest · k6 · React · Vite · TanStack Query · Tailwind · GitHub Actions
+
+See the ADRs for *why* each one.
