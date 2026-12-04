@@ -1,0 +1,11 @@
+{
+  "recommendations": [
+    "dbaeumer.vscode-eslint",
+    "esbenp.prettier-vscode",
+    "editorconfig.editorconfig",
+    "bierner.markdown-mermaid",
+    "ms-azuretools.vscode-docker",
+    "prisma.prisma",
+    "redhat.vscode-yaml"
+  ]
+}

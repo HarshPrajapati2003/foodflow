@@ -1,0 +1,27 @@
+packages:
+  - "apps/*"
+  - "services/*"
+  - "packages/*"
+
+# --- pnpm settings (pnpm 10+ reads these here instead of .npmrc) ---
+
+# Fail if Node/pnpm do not satisfy package.json "engines"
+engineStrict: true
+
+# Exact versions in package.json (no ^ or ~). Reproducible builds.
+saveExact: true
+
+# Do not hoist dependencies to the root node_modules.
+# Each package can only import what it explicitly declares, which keeps
+# services honest about their own dependencies (independent deployability).
+hoist: false
+shamefullyHoist: false
+
+# Workspace packages are always linked from the workspace, never fetched from npm.
+linkWorkspacePackages: true
+preferWorkspacePackages: true
+
+# Supply-chain safety: pnpm refuses to run postinstall scripts unless allowed.
+# esbuild (used by tsx and vitest) downloads its platform binary in a postinstall.
+allowBuilds:
+  esbuild: true
