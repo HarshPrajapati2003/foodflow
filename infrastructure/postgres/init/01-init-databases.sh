@@ -1,0 +1,35 @@
+#!/bin/bash
+# Runs ONCE, on first start of an empty data volume, by the postgres image's
+# docker-entrypoint-initdb.d mechanism. Re-running requires deleting the volume:
+#   docker compose down -v
+#
+# Database-per-service, enforced with a ROLE per service:
+#   - restaurant_svc can connect to restaurant_db and nothing else.
+#   - A service that "just wants to peek" at order_db gets "permission denied".
+#   This turns an architecture rule into something the database enforces.
+set -euo pipefail
+
+SERVICES="auth user restaurant menu order payment delivery search"
+
+for svc in $SERVICES; do
+  db="${svc}_db"
+  role="${svc}_svc"
+  echo ">>> creating role ${role} and database ${db}"
+  psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname postgres <<-EOSQL
+    DO \$\$
+    BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${role}') THEN
+        CREATE ROLE ${role} LOGIN PASSWORD '${SERVICE_DB_PASSWORD}';
+      END IF;
+    END
+    \$\$;
+
+    SELECT 'CREATE DATABASE ${db} OWNER ${role}'
+    WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = '${db}')\gexec
+
+    REVOKE ALL ON DATABASE ${db} FROM PUBLIC;
+    GRANT ALL PRIVILEGES ON DATABASE ${db} TO ${role};
+EOSQL
+done
+
+echo ">>> databases ready"

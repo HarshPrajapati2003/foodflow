@@ -168,4 +168,36 @@ Docker runs the command on an interval; after `retries` failures the container i
 gate `depends_on` on health. We probe `/health/live` only: a dependency outage must not make Docker restart us
 (that is readiness's job, consumed by the load balancer).
 
+### Docker Compose: networks, volumes, health-gated startup (Milestone 2.5)
+Compose declares the whole local environment in one file. All containers join the `foodflow` bridge network and
+reach each other by **service name** (`postgres`, `redis`, `kafka:9092`); Docker's embedded DNS resolves them. That
+is our service discovery until Kubernetes. **Named volumes** (`pg_data`, `redis_data`, `kafka_data`) survive
+`docker compose down`; only `down -v` deletes them. `depends_on: condition: service_healthy` gates a container on
+another's HEALTHCHECK, not merely on it having started. Code: `docker-compose.yml`.
+
+### Database-per-service, enforced by the database
+`infrastructure/postgres/init/01-init-databases.sh` runs once on an empty volume and creates one database and one
+login role per service, revoking PUBLIC access. `restaurant_svc` connecting to `order_db` fails with "permission
+denied for database". An architecture rule became a hard constraint. In production the eight databases would be
+separate instances; the roles and URLs stay identical.
+
+### Redis as a primary store: AOF and noeviction
+Cart Service treats Redis as its database, so `appendonly yes` + `appendfsync everysec` (≤1 s of writes lost on a
+crash) instead of relying on RDB snapshots (minutes lost). `maxmemory-policy noeviction` makes writes fail loudly
+when full rather than silently evicting a cart to make room for a menu cache entry. Mixing cache and store in one
+Redis is a trade-off revisited in Phase 7. Code: `infrastructure/redis/redis.conf`.
+
+### Kafka in KRaft mode
+No ZooKeeper. One node runs both roles: **controller** (cluster metadata, leader election via Raft) and **broker**
+(stores partitions, serves producers/consumers). Three listeners: `PLAINTEXT` for containers (`kafka:9092`),
+`PLAINTEXT_HOST` for the Windows host (`localhost:29092`), `CONTROLLER` for Raft. The advertised listener is what a
+client is *told* to connect to after bootstrap, which is why containers and host need different ones.
+Single broker ⇒ replication factor 1; production uses 3 brokers and RF 3. `auto.create.topics.enable=false` so a
+typo in a topic name fails fast instead of creating junk. Verified: created `smoke.test` with 3 partitions, produced
+and consumed two messages, deleted it. Kafka UI at http://localhost:8080.
+
+### Git Bash path mangling
+`docker exec kafka /opt/kafka/bin/x.sh` from Git Bash becomes `C:/Program Files/Git/opt/kafka/...`. Fix:
+`MSYS_NO_PATHCONV=1`, or run from PowerShell (no conversion).
+
 *(entries continue as we build)*
