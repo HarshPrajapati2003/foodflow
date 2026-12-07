@@ -1,5 +1,6 @@
 # FoodFlow local infrastructure.
 #   pnpm infra:up      (docker compose up -d)
+#   http://localhost:8000  -> nginx -> services (the only public entry point)
 #   pnpm infra:down    (docker compose down)         keeps data volumes
 #   docker compose down -v                            wipes data volumes (re-runs DB init)
 #
@@ -120,8 +121,30 @@ services:
       DATABASE_URL: postgresql://restaurant_svc:${SERVICE_DB_PASSWORD}@postgres:5432/restaurant_db
       REDIS_URL: redis://redis:6379
       KAFKA_BROKERS: kafka:9092
+    # No "ports:" any more. The service is reachable ONLY on the private network,
+    # through nginx. "expose" is documentation: it publishes nothing to the host.
+    expose:
+      - "4003"
+    networks: [foodflow]
+
+  # ---------------------------------------------------------------- Nginx (edge reverse proxy)
+  # The single public entry point. Everything the outside world sends goes through here.
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: foodflow-nginx
+    volumes:
+      - ./infrastructure/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
     ports:
-      - "4003:4003"   # removed in 2.6 when Nginx becomes the only entry point
+      - "${NGINX_PORT:-8000}:80"
+    depends_on:
+      restaurant-service:
+        condition: service_healthy   # nginx resolves upstream names at startup; they must exist
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/nginx/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 3s
     networks: [foodflow]
 
 networks:

@@ -34,3 +34,19 @@ flowchart TB
 
 Only Nginx (and dev tools like Kafka UI / Grafana) publish ports to the host. Services are reachable only inside the
 network. That is our first security boundary.
+
+## Current state (end of Phase 2)
+
+```mermaid
+flowchart LR
+  Client["curl / browser<br/>localhost:8000"] --> NGX["nginx :80<br/>request-id, keep-alive, JSON errors"]
+  subgraph net["docker network: foodflow (no host ports for services)"]
+    NGX --> RS["restaurant-service :4003<br/>HEALTHCHECK /health/live"]
+    RS -.->|Phase 4| PG[(postgres:17<br/>8 DBs, 8 roles)]
+    RS -.->|Phase 7| REDIS[(redis:7 AOF)]
+    RS -.->|Phase 6| KAFKA[(kafka 3.9 KRaft)]
+    KAFKA --> KUI["kafka-ui :8080"]
+  end
+```
+
+Dev-only host ports: nginx 8000, kafka-ui 8080, postgres 5432, redis 6379, kafka 29092.

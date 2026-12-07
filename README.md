@@ -64,3 +64,21 @@ Apache Kafka (KRaft) · Docker Compose · Nginx · Pino · Prometheus · Grafana
 Supertest · k6 · React · Vite · TanStack Query · Tailwind · GitHub Actions
 
 See the ADRs for *why* each one.
+
+## Running locally (Phase 2 state)
+
+```powershell
+Copy-Item .env.example .env        # once; dev placeholders only
+pnpm install
+pnpm infra:up                      # docker compose up -d --build
+```
+
+| What | Where |
+|---|---|
+| Public entry point (nginx) | http://localhost:8000 (try `/restaurants`, `/nginx/health`) |
+| Kafka UI | http://localhost:8080 |
+| PostgreSQL / Redis / Kafka from the host | localhost:5432 / localhost:6379 / localhost:29092 |
+| Services | **not** published to the host; reachable only through nginx |
+
+`pnpm test` runs every package and service test. `pnpm infra:down` stops containers and keeps data;
+`docker compose down -v` wipes the volumes and re-runs the database init script.

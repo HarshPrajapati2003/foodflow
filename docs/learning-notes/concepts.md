@@ -200,4 +200,38 @@ and consumed two messages, deleted it. Kafka UI at http://localhost:8080.
 `docker exec kafka /opt/kafka/bin/x.sh` from Git Bash becomes `C:/Program Files/Git/opt/kafka/...`. Fix:
 `MSYS_NO_PATHCONV=1`, or run from PowerShell (no conversion).
 
+### Reverse proxy vs load balancer vs API gateway (Milestone 2.6)
+Three names, three jobs, often one box. A **reverse proxy** sits in front of servers and forwards requests on
+their behalf (the client never sees the servers). A **load balancer** is a reverse proxy that spreads traffic over
+several copies of the same server. An **API gateway** is a reverse proxy that understands the application: it
+verifies tokens, applies per-user limits, rewrites paths, aggregates. FoodFlow uses Nginx for the first two
+(edge, TLS later, routing, keep-alive pools, body caps) and a custom Express gateway for the third (Phase 3),
+per ADR-009. Rule of thumb: the edge should be dumb and fast; application logic lives one hop in.
+
+### Nginx as the only entry point
+`services.restaurant-service.ports` is gone; the service is reachable only on the `foodflow` network and only
+through nginx on http://localhost:8000. `expose:` publishes nothing, it is documentation. Public health probes
+are a leak (topology + cheap probing), so nginx answers 404 for `/health/*`; Docker still probes the container
+from inside. Nginx has its own `/nginx/health` that never touches an upstream, so it tells you about nginx only.
+Code: `infrastructure/nginx/nginx.conf`, `docker-compose.yml`.
+
+### What the proxy adds to every request
+`X-Request-ID` (honoured if the client sent one, else minted by nginx) so the nginx access log and the service
+log share one id. `X-Forwarded-For` and `X-Forwarded-Proto` so the service knows the real client IP and scheme;
+Express only believes them because `trust proxy 1` was set in 2.3. `Connection ""` + `proxy_http_version 1.1`
++ `keepalive 32` in the upstream block reuse TCP connections to the service instead of a new handshake per request.
+Service keep-alive timeout (65 s) is longer than the proxy idle timeout for exactly this reason.
+
+### Nginx error contract and upstream failures
+`error_page 502 503 504 @upstream_error` turns the HTML error page into the same JSON shape the services use,
+`{ error: { code, message, requestId } }`. Verified by stopping the service: nginx answered 504 with code
+`GATEWAY_TIMEOUT` after `proxy_connect_timeout 2s`; after `docker compose start` the next request was 200 with no
+nginx restart. Trade-off: nginx resolves `restaurant-service` once at startup, so compose gates nginx on the
+service being healthy. In Kubernetes an Ingress controller re-resolves dynamically; the config shape stays.
+
+### Timeouts are a security feature
+`client_body_timeout` / `client_header_timeout` (10 s) cut off slow senders (slowloris). `client_max_body_size 1m`
+is the outer wall; the service keeps its own 100 kb JSON limit. `server_tokens off` hides the nginx version.
+Defence in depth: each layer assumes the one in front of it can be bypassed.
+
 *(entries continue as we build)*
