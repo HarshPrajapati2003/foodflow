@@ -21,6 +21,11 @@ shamefullyHoist: false
 linkWorkspacePackages: true
 preferWorkspacePackages: true
 
+# `pnpm deploy` copies one service + its production deps into a self-contained
+# folder (used by Dockerfiles). pnpm 10+ requires injected workspace packages for
+# deploy unless legacy mode is forced; legacy (symlink-based) is fine for us.
+forceLegacyDeploy: true
+
 # Supply-chain safety: pnpm refuses to run postinstall scripts unless allowed.
 # esbuild (used by tsx and vitest) downloads its platform binary in a postinstall.
 allowBuilds:

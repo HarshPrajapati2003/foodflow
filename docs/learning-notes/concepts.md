@@ -101,4 +101,71 @@ Code: `packages/common/src/http/express-augment.ts`.
 each package declares its own `@types/node`, and `tsconfig.base.json` sets `"types": ["node"]`. The same rule caught
 the augmentation: `express-serve-static-core` types had to be an explicit devDependency of `common`.
 
+### Service skeleton: app.ts vs server.ts (Milestone 2.3)
+`createApp(deps)` builds the Express app and never listens. `server.ts` loads config, creates the logger, wires
+readiness checks, listens, and handles signals. Tests import `createApp` and drive it in memory with Supertest.
+Dependencies are passed in (`logger`, `readinessChecks`), not imported as globals, so tests can substitute them.
+Code: `services/restaurant-service/src/{app,server}.ts`.
+
+### Middleware order
+Request context → request logger → health probes → body parser (with size limit) → routes → 404 → error handler.
+Health before body parsing keeps probes cheap. Error handler always last. `trust proxy = 1` so `req.ip` comes from
+Nginx's `X-Forwarded-For` (exactly one hop; never `true`).
+
+### Graceful shutdown (SIGTERM)
+Docker/Kubernetes send SIGTERM, wait a grace period (10 s default), then SIGKILL. In that window: flip readiness to
+503 so the load balancer stops routing, `server.close()` to stop accepting new connections and wait for in-flight
+ones, a force-exit timer as a safety net, exit 0. Later: close DB pools and Kafka consumers before exiting.
+Node 19+ closes idle keep-alive sockets itself inside `close()`. The `unref()` on the timer stops it from keeping the
+event loop alive on its own. Windows note: `kill` on Windows terminates immediately; graceful drain is verified
+inside the Linux container in 2.4.
+
+### Keep-alive timeouts behind a proxy
+Node's default `keepAliveTimeout` is 5 s; Nginx/ALB keep idle upstream connections ~60 s. If Node closes first, the
+proxy may write to a dead socket and return a spurious 502. Rule: `keepAliveTimeout` > proxy idle timeout, and
+`headersTimeout` > `keepAliveTimeout`. We use 65 s / 66 s.
+
+### Crash on programmer errors
+`uncaughtException` / `unhandledRejection` → log fatal, `process.exit(1)`. The process is in an unknown state; let
+the orchestrator restart it. Never swallow these to "keep running".
+
+### Tests catching real bugs
+The 413 test failed because the error handler mapped every body-parser error to 400. Fix: honour the parser's own
+`status` (413 too large, 400 malformed). The rule now lives as a test in `packages/common`.
+
+### Docker images, containers, layers (Milestone 2.4)
+An **image** is a read-only stack of layers (one per Dockerfile instruction) plus metadata (CMD, ENV, USER,
+HEALTHCHECK). A **container** is a running process started from an image with a thin writable layer on top. Layers
+are cached by their inputs: order instructions from least-changing (base image, manifests) to most-changing (source)
+so a code edit rebuilds only the last few layers. Code: `services/restaurant-service/Dockerfile`.
+
+### Multi-stage builds
+`base → deps → build → runtime`. Build tools (pnpm, TypeScript, devDependencies, source) live in intermediate
+stages; only `/prod/app` is copied into the final stage. Result: a 179 MB image of which ~15 MB is ours and the rest
+is `node:22-alpine`. Without multi-stage the image would carry the full workspace and devDependencies (hundreds of MB)
+and a larger attack surface.
+
+### pnpm in Docker: `--filter "pkg..."` and `pnpm deploy`
+`--filter "@foodflow/restaurant-service..."` selects the service plus every workspace package it depends on, so
+`pnpm install` and `pnpm run build` touch only what this image needs. `pnpm deploy --prod <dir>` then copies the
+service, its `dist`, and a production-only `node_modules` (with `@foodflow/*` dist folders) into one self-contained
+directory. `forceLegacyDeploy: true` in `pnpm-workspace.yaml` is required by pnpm 10+. Each package declares its
+own `typescript` so it can build alone inside the filter.
+
+### .dockerignore and the build context
+The build context is the repo root (so Dockerfiles can see `packages/*`). `.dockerignore` keeps `node_modules`,
+`dist`, `.env`, `.git`, docs and tests out of the context: faster uploads, no secrets in layers, no stale host
+builds leaking in.
+
+### Non-root user, PID 1, and signals
+`USER app` so a compromised process is unprivileged. `CMD ["node", "dist/server.js"]` in exec form makes node PID 1,
+which receives SIGTERM directly. Shell form (`CMD node dist/server.js`) makes `/bin/sh` PID 1, and sh does not
+forward signals, so graceful shutdown would never run and every `docker stop` would wait 10 s then SIGKILL.
+Verified: `docker stop` → "shutdown requested" → "all connections drained" → exit 0 in 0.7 s.
+
+### Docker HEALTHCHECK
+Docker runs the command on an interval; after `retries` failures the container is marked unhealthy. Compose can
+gate `depends_on` on health. We probe `/health/live` only: a dependency outage must not make Docker restart us
+(that is readiness's job, consumed by the load balancer).
+
 *(entries continue as we build)*

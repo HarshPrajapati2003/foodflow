@@ -1,0 +1,31 @@
+{
+  "name": "@foodflow/restaurant-service",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Restaurant registration, operating hours, and order acceptance",
+  "type": "module",
+  "main": "./dist/server.js",
+  "scripts": {
+    "dev": "tsx watch --env-file=.env src/server.ts",
+    "start": "node dist/server.js",
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run --passWithNoTests"
+  },
+  "dependencies": {
+    "@foodflow/common": "workspace:*",
+    "@foodflow/config": "workspace:*",
+    "@foodflow/logger": "workspace:*",
+    "express": "5.3.0"
+  },
+  "devDependencies": {
+    "@types/express": "5.0.6",
+    "@types/node": "26.6.11",
+    "@types/supertest": "7.2.1",
+    "supertest": "7.3.2",
+    "typescript": "7.0.2"
+  },
+  "files": [
+    "dist"
+  ]
+}

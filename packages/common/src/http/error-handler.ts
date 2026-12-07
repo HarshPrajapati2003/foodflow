@@ -37,7 +37,12 @@ export function errorHandler(fallbackLogger: Logger): ErrorRequestHandler {
         err.issues.map((i) => ({ path: i.path.join("."), message: i.message })),
       );
     } else if (isBodyParserError(err)) {
-      appError = new ValidationError(undefined, "Malformed request body");
+      // body-parser errors: entity.too.large (413), entity.parse.failed (400),
+      // encoding.unsupported (415), ... Honour its status, keep our shape.
+      appError =
+        err.status === 413
+          ? new AppError(413, "PAYLOAD_TOO_LARGE", "Request body exceeds the size limit")
+          : new AppError(err.status ?? 400, "MALFORMED_BODY", "Malformed request body");
     } else {
       appError = new AppError(500, "INTERNAL_ERROR", "An unexpected error occurred", undefined, false);
     }
@@ -61,12 +66,17 @@ export function errorHandler(fallbackLogger: Logger): ErrorRequestHandler {
   };
 }
 
-function isBodyParserError(err: unknown): boolean {
+interface BodyParserError {
+  type: string;
+  status?: number;
+}
+
+function isBodyParserError(err: unknown): err is BodyParserError {
   return (
     typeof err === "object" &&
     err !== null &&
     "type" in err &&
     typeof (err as { type: unknown }).type === "string" &&
-    (err as { type: string }).type.startsWith("entity.")
+    /^(entity|encoding|charset|request|parameters)\./.test((err as { type: string }).type)
   );
 }

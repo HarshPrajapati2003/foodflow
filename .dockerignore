@@ -1,0 +1,28 @@
+# Build context is the repo root (so Dockerfiles can see packages/*).
+# Everything listed here is never sent to the Docker daemon.
+
+# dependencies and build output: the image installs and builds its own
+node_modules
+**/node_modules
+**/dist
+**/coverage
+**/*.tsbuildinfo
+
+# secrets and local config
+**/.env
+**/.env.*
+!**/.env.example
+
+# not needed inside an image
+.git
+.github
+.vscode
+.idea
+docs
+scripts
+infrastructure
+apps
+**/*.md
+**/*.test.ts
+**/Dockerfile
+docker-compose*.yml

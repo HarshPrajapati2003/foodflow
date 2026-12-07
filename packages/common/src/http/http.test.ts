@@ -16,7 +16,7 @@ const logger = createLogger({ serviceName: "test", pretty: false, level: "silent
 
 function buildApp() {
   const app = express();
-  app.use(express.json());
+  app.use(express.json({ limit: "1kb" }));
   app.use(requestContext(logger));
   app.use(
     healthRouter({
@@ -96,6 +96,19 @@ describe("common http", () => {
     expect(res.status).toBe(500);
     expect(res.body.error.code).toBe("INTERNAL_ERROR");
     expect(res.body.error.message).not.toContain("null deref");
+  });
+
+  it("maps body-parser errors to their own status", async () => {
+    const tooLarge = await request(buildApp()).post("/echo").send({ name: "x".repeat(2000) });
+    expect(tooLarge.status).toBe(413);
+    expect(tooLarge.body.error.code).toBe("PAYLOAD_TOO_LARGE");
+
+    const malformed = await request(buildApp())
+      .post("/echo")
+      .set("content-type", "application/json")
+      .send("{ not json");
+    expect(malformed.status).toBe(400);
+    expect(malformed.body.error.code).toBe("MALFORMED_BODY");
   });
 
   it("returns 404 for unknown routes", async () => {

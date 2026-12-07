@@ -48,6 +48,9 @@ importers:
       supertest:
         specifier: 7.3.2
         version: 7.3.2
+      typescript:
+        specifier: 7.0.2
+        version: 7.0.2
 
   packages/config:
     dependencies:
@@ -58,6 +61,9 @@ importers:
       '@types/node':
         specifier: 26.6.11
         version: 26.6.11
+      typescript:
+        specifier: 7.0.2
+        version: 7.0.2
 
   packages/logger:
     dependencies:
@@ -71,8 +77,11 @@ importers:
       '@types/node':
         specifier: 26.6.11
         version: 26.6.11
+      typescript:
+        specifier: 7.0.2
+        version: 7.0.2
 
-  services/auth-service:
+  services/restaurant-service:
     dependencies:
       '@foodflow/common':
         specifier: workspace:*
@@ -99,9 +108,9 @@ importers:
       supertest:
         specifier: 7.3.2
         version: 7.3.2
-      tsx:
-        specifier: 4.23.15
-        version: 4.23.15
+      typescript:
+        specifier: 7.0.2
+        version: 7.0.2
 
 packages:
 
