@@ -1,4 +1,4 @@
-import express, { type Express, Router } from "express";
+import express, { type Express } from "express";
 import type { Logger } from "@foodflow/logger";
 import {
   errorHandler,
@@ -8,6 +8,8 @@ import {
   requestLogger,
   type HealthCheck,
 } from "@foodflow/common";
+import { authRouter } from "./auth/auth-router.js";
+import { AuthService } from "./auth/auth-service.js";
 import type { Db } from "./db.js";
 import { UserRepository } from "./users/user-repository.js";
 
@@ -37,22 +39,15 @@ export function createApp(deps: AppDeps): Express {
 
   app.use(express.json({ limit: "100kb" }));
 
-  // Routes receive their dependencies explicitly. No global singletons: tests
-  // can hand in a different db, and the wiring is visible in one place.
+  // Composition root: the one place that wires layers together.
+  // db -> repository -> service -> router. No global singletons, so tests can
+  // hand in a different db and the dependency graph is visible here.
   const users = new UserRepository(deps.db);
-  app.use("/auth", authRouter(users));
+  const auth = new AuthService(users);
+  app.use("/auth", authRouter(auth));
 
   app.use(notFoundHandler());
   app.use(errorHandler(deps.logger));
 
   return app;
-}
-
-// Placeholder until 3.1 part B (register/login). Keeps the route tree visible.
-function authRouter(_users: UserRepository): Router {
-  const router = Router();
-  router.get("/", (_req, res) => {
-    res.json({ data: { service: "auth-service", routes: ["POST /auth/register", "POST /auth/login"] } });
-  });
-  return router;
 }

@@ -127,6 +127,26 @@ services:
       - "4003"
     networks: [foodflow]
 
+  auth-service:
+    build:
+      context: .
+      dockerfile: services/auth-service/Dockerfile
+    image: foodflow/auth-service:dev
+    container_name: foodflow-auth-service
+    environment:
+      NODE_ENV: production
+      SERVICE_NAME: auth-service
+      PORT: 4001
+      LOG_LEVEL: info
+      # Inside the network: service name + container port (5432), not the host's 5433.
+      DATABASE_URL: postgresql://auth_svc:${SERVICE_DB_PASSWORD}@postgres:5432/auth_db
+    expose:
+      - "4001"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [foodflow]
+
   # ---------------------------------------------------------------- Nginx (edge reverse proxy)
   # The single public entry point. Everything the outside world sends goes through here.
   nginx:
@@ -137,8 +157,11 @@ services:
     ports:
       - "${NGINX_PORT:-8000}:80"
     depends_on:
+      # nginx resolves upstream names at startup; every upstream must exist first
       restaurant-service:
-        condition: service_healthy   # nginx resolves upstream names at startup; they must exist
+        condition: service_healthy
+      auth-service:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1/nginx/health"]
       interval: 10s

@@ -75,7 +75,7 @@ pnpm infra:up                      # docker compose up -d --build
 
 | What | Where |
 |---|---|
-| Public entry point (nginx) | http://localhost:8000 (try `/restaurants`, `/nginx/health`) |
+| Public entry point (nginx) | http://localhost:8000 (try `/restaurants`, `/auth`, `/nginx/health`) |
 | Kafka UI | http://localhost:8080 |
 | PostgreSQL / Redis / Kafka from the host | localhost:5433 / localhost:6379 / localhost:29092 |
 | Services | **not** published to the host; reachable only through nginx |

@@ -20,6 +20,7 @@ node_modules
 .idea
 docs
 scripts
+!scripts/docker
 infrastructure
 apps
 **/*.md

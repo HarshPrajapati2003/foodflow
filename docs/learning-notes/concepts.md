@@ -283,4 +283,37 @@ not the container, so `auth_svc` got "authentication failed". Diagnosis: `netsta
 PIDs. Fix: publish the container on 5433 (`POSTGRES_PORT`). Lesson: when credentials "stop working", first prove
 which server you are actually talking to.
 
+### Layers: router -> service -> repository (Milestone 3.1b)
+`auth-router.ts` knows HTTP (status codes, `req.validated`). `auth-service.ts` knows the use case (hash, create,
+verify) and throws AppErrors. `user-repository.ts` knows Prisma. `app.ts` is the composition root that wires
+db -> repository -> service -> router once. No layer imports the one above it, and each can be tested alone:
+the router with a stubbed service, the service with an in-memory repository, the repository against a real DB.
+
+### Input contracts with Zod
+`schemas.ts` is the only definition of what a request may contain. `.strict()` rejects unknown keys. Email is
+trimmed and lower-cased *in the schema*, so the database and the application agree on identity (the unique index
+then catches `ADA@example.com` vs `ada@example.com`). Password rules are length-only (NIST 800-63B); composition
+rules push people toward `Password1!`. Self-registration can never yield ADMIN: the enum simply does not include it.
+
+### Login without an oracle
+Two leaks to close. **Message**: "no such email" vs "wrong password" tells an attacker which emails have accounts,
+so both return 401 `UNAUTHORIZED` "Invalid email or password". **Timing**: skipping the hash check for unknown
+emails would answer in ~1 ms instead of ~50 ms, and response time becomes the oracle. `AuthService.login` always
+verifies against a real hash (a dummy one when the user is missing). Measured through nginx: 43 ms vs 51 ms.
+The test asserts both responses have the same code and message.
+
+### Migrations are a deployment step, not a startup step
+The image contains the generated client but not the Prisma CLI. If the service ran `migrate deploy` on boot, N
+replicas starting together would race to migrate. Dev: run `pnpm --filter @foodflow/auth-service db:migrate:deploy`
+from the host (host 5433 and container `postgres:5432` are the same database). Prod (Phase 11): a one-shot job in
+the pipeline before the rollout.
+
+### Optional peer dependencies can bloat production images
+`@prisma/client` declares `prisma` and `typescript` as optional peers; pnpm resolved them to our devDependencies
+and `pnpm deploy --prod` shipped the whole CLI (React, Prisma Studio, mysql2, pglite): 501 MB. Overrides and
+`pnpm remove` in the build stage did not change the resolution. Fix: `scripts/docker/prune-deploy.mjs` walks
+pnpm's `.pnpm/<id>/node_modules/<name>` layout from the app's direct deps, following only `dependencies` and
+`optionalDependencies`, and deletes unreachable store entries: 257 MB. Lesson: always look inside the image
+(`du -sm node_modules/.pnpm/* | sort -n`), never trust the manifest alone.
+
 *(entries continue as we build)*
