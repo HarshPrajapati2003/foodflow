@@ -316,4 +316,36 @@ pnpm's `.pnpm/<id>/node_modules/<name>` layout from the app's direct deps, follo
 `optionalDependencies`, and deletes unreachable store entries: 257 MB. Lesson: always look inside the image
 (`du -sm node_modules/.pnpm/* | sort -n`), never trust the manifest alone.
 
+### JWT, RS256 and JWKS (Milestone 3.2)
+A JWT is `base64url(header).base64url(payload).signature`. Anyone can READ it (it is not encrypted); the signature
+proves who WROTE it and that nothing changed. HS256 uses one shared secret for signing and verifying, so every
+verifier could also forge. RS256 splits that: Auth Service signs with a private key; everyone else verifies with
+the public key fetched from `GET /.well-known/jwks.json` (a JWK Set, RFC 7517, at the well-known path, RFC 8615).
+Consequence (ADR-010): the gateway verifies locally, with zero calls to Auth per request, and keeps working while
+Auth is down. Code: `src/tokens/token-service.ts`, `src/tokens/jwks-router.ts`.
+
+### Claims and what each one defends against
+`iss` (issuer) rejects tokens minted by another system. `aud` (audience) rejects a valid FoodFlow token being
+replayed against a different API. `sub` is the user id. `exp` bounds the damage of a stolen token (15 min). `jti`
+gives each token an id so one token can be deny-listed. `kid` in the header names the key, so verifiers can hold
+two keys during rotation. `role` is our custom claim: RBAC at the gateway without a database call. The test file
+proves each: wrong key -> `JWKSNoMatchingKey`, wrong audience -> `JWTClaimValidationFailed`.
+
+### Why the access token is short and the refresh token is separate
+An access token cannot be revoked without a lookup on every request (which is what we wanted to avoid). So it is
+short-lived and the long-lived credential is the refresh token (3.3), which is opaque, stored hashed, and CAN be
+revoked. Login responses carry `Cache-Control: no-store`: tokens are credentials, no shared cache may keep them.
+
+### Secrets are files, mounted at runtime
+The private key is a PKCS#8 PEM file generated locally (`pnpm --filter @foodflow/auth-service keys:generate`),
+git-ignored and docker-ignored. Compose `secrets:` mounts it at `/run/secrets/jwt_private_key` (verified: present
+there, absent from the image). Kubernetes secret volumes and most secret managers present the same file shape, so
+`JWT_PRIVATE_KEY_FILE` is the only contract the code has. Why not an env var? Multi-line PEMs get mangled, env vars
+leak into `docker inspect`, child processes and crash dumps. `kid` is the RFC 7638 thumbprint of the public key:
+deterministic, so rotation = publish two kids, switch signing, retire the old one after 15 minutes.
+
+### WebCrypto keys are non-extractable by default
+`importPKCS8` returns a key that cannot be exported unless `{ extractable: true }` is passed; deriving the public
+JWK needs that. "Extractable" governs the export API only; the private key never leaves the process either way.
+
 *(entries continue as we build)*

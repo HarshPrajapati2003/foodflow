@@ -37,3 +37,6 @@ infrastructure/**/data/
 
 # prisma generated client (rebuilt by "prisma generate")
 services/*/src/generated/
+
+# private signing keys (generate locally: pnpm --filter @foodflow/auth-service keys:generate)
+services/*/keys/

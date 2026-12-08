@@ -17,12 +17,14 @@ export function authRouter(auth: AuthService): Router {
     res.status(201).json({ data: { user } });
   });
 
-  // 200 with the user for now. Milestone 3.2 adds the access token and the
+  // 200 with the user and a short-lived access token. Milestone 3.3 adds the
   // refresh-token cookie; the request contract does not change.
   router.post("/login", validate({ body: loginSchema }), async (req, res) => {
     const input = req.validated?.body as LoginInput;
-    const user = await auth.login(input);
-    res.json({ data: { user } });
+    const result = await auth.login(input);
+    // Tokens are credentials: never let a shared cache store this response.
+    res.set("Cache-Control", "no-store");
+    res.json({ data: result });
   });
 
   return router;

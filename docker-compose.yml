@@ -140,6 +140,13 @@ services:
       LOG_LEVEL: info
       # Inside the network: service name + container port (5432), not the host's 5433.
       DATABASE_URL: postgresql://auth_svc:${SERVICE_DB_PASSWORD}@postgres:5432/auth_db
+      # Compose mounts each secret as a file under /run/secrets/<name> (tmpfs, read-only).
+      # Same shape as Kubernetes secret volumes, so the service code never changes.
+      JWT_PRIVATE_KEY_FILE: /run/secrets/jwt_private_key
+      JWT_ISSUER: foodflow-auth
+      JWT_AUDIENCE: foodflow-api
+    secrets:
+      - jwt_private_key
     expose:
       - "4001"
     depends_on:
@@ -178,3 +185,9 @@ volumes:
   pg_data:
   redis_data:
   kafka_data:
+
+# Secrets are files on the host, never values in this YAML or in images.
+# Generate once: pnpm --filter @foodflow/auth-service keys:generate
+secrets:
+  jwt_private_key:
+    file: ./services/auth-service/keys/private.pem

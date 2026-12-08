@@ -1,18 +1,30 @@
+import { readFileSync } from "node:fs";
 import type { Server } from "node:http";
 import { createLogger } from "@foodflow/logger";
 import { createApp } from "./app.js";
 import { loadConfig } from "./config.js";
 import { createDb, pingDb } from "./db.js";
+import { TokenService } from "./tokens/token-service.js";
 
 /**
- * Bootstrap: config → logger → db → app → listen → signal → drain → disconnect → exit.
- * Compared with restaurant-service, two things are new: the db readiness check
- * and releasing the connection pool during shutdown.
+ * Bootstrap: config → logger → signing key → db → app → listen → signal → drain → disconnect → exit.
+ * Everything that can fail at boot (bad config, unreadable key, non-RSA key)
+ * fails HERE, before we listen. A service that is up but cannot sign tokens
+ * would pass health checks and fail every login.
  */
-function main(): void {
+async function main(): Promise<void> {
   const env = loadConfig();
   const logger = createLogger({ serviceName: env.SERVICE_NAME, level: env.LOG_LEVEL, env: env.NODE_ENV });
   const state = { shuttingDown: false };
+
+  // Read the key once, at boot. The PEM itself is never logged.
+  const tokens = await TokenService.create({
+    privateKeyPem: readFileSync(env.JWT_PRIVATE_KEY_FILE, "utf8"),
+    issuer: env.JWT_ISSUER,
+    audience: env.JWT_AUDIENCE,
+    accessTokenTtlSeconds: env.ACCESS_TOKEN_TTL_SECONDS,
+  });
+  logger.info({ kid: tokens.jwks().keys[0]?.kid, issuer: env.JWT_ISSUER }, "signing key loaded");
 
   // Creating the client does NOT open connections yet; the first query does.
   // That is why readiness, not startup, proves the database is reachable.
@@ -21,6 +33,7 @@ function main(): void {
   const app = createApp({
     logger,
     db,
+    tokens,
     version: process.env["APP_VERSION"] ?? "dev",
     readinessChecks: {
       lifecycle: () => {
@@ -77,9 +90,8 @@ function main(): void {
   });
 }
 
-try {
-  main();
-} catch (err) {
+main().catch((err: unknown) => {
+  // Config, key file or key import failed: there may be no logger yet.
   console.error(err instanceof Error ? err.message : err);
   process.exit(1);
-}
+});

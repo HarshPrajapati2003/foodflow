@@ -1,7 +1,12 @@
 import { UnauthorizedError } from "@foodflow/common";
 import { hashPassword, verifyPassword } from "../password.js";
+import type { IssuedToken, TokenService } from "../tokens/token-service.js";
 import { type PublicUser, toPublicUser, type UserRepository } from "../users/user-repository.js";
 import type { LoginInput, RegisterInput } from "./schemas.js";
+
+export interface LoginResult extends IssuedToken {
+  user: PublicUser;
+}
 
 /**
  * Use cases. No Express, no Prisma: takes validated input, returns domain
@@ -12,7 +17,10 @@ export class AuthService {
   // A real hash, computed once, used when the email is unknown (see login()).
   private readonly dummyHash: Promise<string> = hashPassword("dummy-password-for-timing");
 
-  constructor(private readonly users: UserRepository) {}
+  constructor(
+    private readonly users: UserRepository,
+    private readonly tokens: TokenService,
+  ) {}
 
   async register(input: RegisterInput): Promise<PublicUser> {
     const passwordHash = await hashPassword(input.password);
@@ -30,7 +38,7 @@ export class AuthService {
    *     response time becomes the oracle instead. So we always verify
    *     against a real hash.
    */
-  async login(input: LoginInput): Promise<PublicUser> {
+  async login(input: LoginInput): Promise<LoginResult> {
     const user = await this.users.findByEmail(input.email);
     const hashToCheck = user?.passwordHash ?? (await this.dummyHash);
     const passwordOk = await verifyPassword(hashToCheck, input.password);
@@ -38,6 +46,8 @@ export class AuthService {
     if (!user || !passwordOk) {
       throw new UnauthorizedError("Invalid email or password");
     }
-    return toPublicUser(user);
+
+    const issued = await this.tokens.issueAccessToken({ id: user.id, role: user.role });
+    return { user: toPublicUser(user), ...issued };
   }
 }

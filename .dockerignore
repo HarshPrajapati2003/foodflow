@@ -9,6 +9,7 @@ node_modules
 **/*.tsbuildinfo
 
 # secrets and local config
+**/keys
 **/.env
 **/.env.*
 !**/.env.example
