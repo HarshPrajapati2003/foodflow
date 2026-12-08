@@ -43,6 +43,9 @@ the default failure mode. `payments.order_id UNIQUE` is a one-line idempotency g
 **Decision.** Prisma. Migrations and type safety matter more than the thin runtime overhead.
 **Consequences.** For hot paths and tricky queries (search, outbox polling with `FOR UPDATE SKIP LOCKED`) we will
 drop to `prisma.$queryRaw`. That is intentional: you learn when ORMs stop helping.
+**Update (Phase 3.1).** Prisma 7: datasource URL lives in `prisma.config.ts`, the client uses a driver adapter
+(`@prisma/adapter-pg`, no Rust engine), generated code in `src/generated` is git-ignored. Dev roles get CREATEDB
+for the shadow database used by `migrate dev`; production runs `migrate deploy`, which needs none.
 
 ## ADR-006: Zod for validation
 

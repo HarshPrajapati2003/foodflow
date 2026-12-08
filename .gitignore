@@ -33,3 +33,7 @@ infrastructure/**/data/
 
 # claude local settings
 .claude/settings.local.json
+!.env.test
+
+# prisma generated client (rebuilt by "prisma generate")
+services/*/src/generated/

@@ -49,4 +49,4 @@ flowchart LR
   end
 ```
 
-Dev-only host ports: nginx 8000, kafka-ui 8080, postgres 5432, redis 6379, kafka 29092.
+Dev-only host ports: nginx 8000, kafka-ui 8080, postgres 5433, redis 6379, kafka 29092.

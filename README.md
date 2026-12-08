@@ -77,7 +77,7 @@ pnpm infra:up                      # docker compose up -d --build
 |---|---|
 | Public entry point (nginx) | http://localhost:8000 (try `/restaurants`, `/nginx/health`) |
 | Kafka UI | http://localhost:8080 |
-| PostgreSQL / Redis / Kafka from the host | localhost:5432 / localhost:6379 / localhost:29092 |
+| PostgreSQL / Redis / Kafka from the host | localhost:5433 / localhost:6379 / localhost:29092 |
 | Services | **not** published to the host; reachable only through nginx |
 
 `pnpm test` runs every package and service test. `pnpm infra:down` stops containers and keeps data;

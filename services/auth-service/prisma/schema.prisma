@@ -1,0 +1,33 @@
+// Auth Service owns exactly one database: auth_db. No other service may read it.
+// Other services learn about users through JWT claims (Phase 3.2) and events (Phase 6).
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum Role {
+  CUSTOMER
+  RESTAURANT_OWNER
+  DELIVERY_PARTNER
+  ADMIN
+}
+
+model User {
+  // uuid v7 = time-ordered UUID: unique like v4, but inserts land at the end of
+  // the B-tree index instead of random pages. Cheaper writes at scale.
+  id           String   @id @default(uuid(7)) @db.Uuid
+  // Stored lower-cased by the application. Unique index doubles as the lookup index for login.
+  email        String   @unique @db.VarChar(254)
+  // argon2id PHC string ($argon2id$v=19$m=...,t=...,p=...$salt$hash). Never the password.
+  passwordHash String   @map("password_hash")
+  role         Role     @default(CUSTOMER)
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt    DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@map("users")
+}

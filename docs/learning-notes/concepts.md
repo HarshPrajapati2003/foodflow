@@ -234,4 +234,53 @@ service being healthy. In Kubernetes an Ingress controller re-resolves dynamical
 is the outer wall; the service keeps its own 100 kb JSON limit. `server_tokens off` hides the nginx version.
 Defence in depth: each layer assumes the one in front of it can be bypassed.
 
+
+## Phase 3: Auth & Security
+
+### Prisma 7: schema, migrations, generated client (Milestone 3.1a)
+`prisma/schema.prisma` declares models; `prisma migrate dev --name init` diffs it against the database, writes
+`prisma/migrations/<timestamp>_init/migration.sql` (plain SQL, committed, reviewed like code) and applies it.
+`prisma migrate deploy` applies pending migrations without diffing (production, CI, test DB). Prisma 7 moved the
+datasource URL out of the schema into `prisma.config.ts` and dropped the Rust query engine: the generated client
+talks to PostgreSQL through a **driver adapter** (`@prisma/adapter-pg` over node-postgres). Generated code lands in
+`src/generated/prisma` (git-ignored; `pnpm db:generate` rebuilds it, `build` runs it first). Why not write SQL by
+hand? We will, for hot paths (Phase 7). Prisma buys typed queries and a migration workflow on day one.
+
+### Shadow database and CREATEDB
+`migrate dev` creates a temporary *shadow* database to detect drift between migrations and the live schema, so the
+dev role needs `CREATEDB`. The init script grants it. Production roles never get it: production runs
+`migrate deploy`, which needs no shadow database. Isolation is unchanged: CREATEDB does not grant access to
+databases owned by other roles.
+
+### Integration tests against a real database
+`user-repository.test.ts` runs against `auth_test_db`, a second database per service created by the init script
+and wiped with `deleteMany()` before each test. A mocked repository test only proves you called the mock; the
+unique-email test here is proved by a real `users_email_key` index. `vitest.config.ts` loads `.env.test` with the
+built-in `process.loadEnvFile` and sets `fileParallelism: false` because test files share one table. Setup once:
+`pnpm db:migrate:test`.
+
+### Password hashing: argon2id
+Never store a password; store a slow, salted hash. argon2id is memory-hard (costs RAM, not just CPU), which is what
+makes GPU cracking expensive. OWASP minimum parameters: 19 MiB, 2 iterations, 1 lane; ~50 ms per hash. The PHC
+string (`$argon2id$v=19$m=19456,t=2,p=1$salt$hash`) carries its own parameters, so they can be raised later and
+old hashes still verify. `verifyPassword` returns false for a corrupt hash instead of throwing: a login route must
+not leak *why* it failed. `@node-rs/argon2` ships prebuilt binaries for Windows and Alpine (no node-gyp).
+
+### Uniqueness belongs to the database
+"Check if the email exists, then insert" has a race: two registrations in the same millisecond both pass the
+check. The unique index cannot be raced; the repository catches Prisma error `P2002` and maps it to a 409
+`EMAIL_TAKEN`. Rule: invariants that must hold under concurrency live in constraints, not in application checks.
+
+### Connection pools and shutdown
+`PrismaClient` owns a pool (default 10 connections) that opens lazily on the first query, so readiness, not
+startup, proves the database is reachable (`SELECT 1` check in `/health/ready`). On SIGTERM the pool is closed
+*after* `server.close()` resolves, because in-flight requests may still need it. Pool size x instances must stay
+under `max_connections` (100 by default); PgBouncer in Phase 7.
+
+### A port clash you will meet again
+A locally installed PostgreSQL service also listened on 5432, and `localhost:5432` from the host reached *it*,
+not the container, so `auth_svc` got "authentication failed". Diagnosis: `netstat -ano | findstr :5432` showed two
+PIDs. Fix: publish the container on 5433 (`POSTGRES_PORT`). Lesson: when credentials "stop working", first prove
+which server you are actually talking to.
+
 *(entries continue as we build)*

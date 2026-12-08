@@ -28,5 +28,8 @@ forceLegacyDeploy: true
 
 # Supply-chain safety: pnpm refuses to run postinstall scripts unless allowed.
 # esbuild (used by tsx and vitest) downloads its platform binary in a postinstall.
+# prisma + @prisma/engines download the schema engine used by "prisma migrate".
 allowBuilds:
   esbuild: true
+  "@prisma/engines": true
+  prisma: true
