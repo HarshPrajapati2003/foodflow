@@ -1,17 +1,24 @@
 import { UnauthorizedError } from "@foodflow/common";
+import type { Logger } from "@foodflow/logger";
 import { hashPassword, verifyPassword } from "../password.js";
+import type { IssuedRefreshToken, RefreshTokenRepository } from "../tokens/refresh-token-repository.js";
 import type { IssuedToken, TokenService } from "../tokens/token-service.js";
 import { type PublicUser, toPublicUser, type UserRepository } from "../users/user-repository.js";
 import type { LoginInput, RegisterInput } from "./schemas.js";
 
-export interface LoginResult extends IssuedToken {
+export interface SessionResult extends IssuedToken {
   user: PublicUser;
+  refreshToken: IssuedRefreshToken;
+}
+
+export interface AuthServiceOptions {
+  refreshTokenTtlSeconds: number;
 }
 
 /**
  * Use cases. No Express, no Prisma: takes validated input, returns domain
- * results, throws AppErrors. Routes translate HTTP <-> this; the repository
- * translates this <-> SQL. Each layer can be tested alone.
+ * results, throws AppErrors. Routes translate HTTP <-> this; the repositories
+ * translate this <-> SQL. Each layer can be tested alone.
  */
 export class AuthService {
   // A real hash, computed once, used when the email is unknown (see login()).
@@ -19,7 +26,10 @@ export class AuthService {
 
   constructor(
     private readonly users: UserRepository,
+    private readonly refreshTokens: RefreshTokenRepository,
     private readonly tokens: TokenService,
+    private readonly logger: Logger,
+    private readonly opts: AuthServiceOptions,
   ) {}
 
   async register(input: RegisterInput): Promise<PublicUser> {
@@ -38,7 +48,7 @@ export class AuthService {
    *     response time becomes the oracle instead. So we always verify
    *     against a real hash.
    */
-  async login(input: LoginInput): Promise<LoginResult> {
+  async login(input: LoginInput): Promise<SessionResult> {
     const user = await this.users.findByEmail(input.email);
     const hashToCheck = user?.passwordHash ?? (await this.dummyHash);
     const passwordOk = await verifyPassword(hashToCheck, input.password);
@@ -47,7 +57,56 @@ export class AuthService {
       throw new UnauthorizedError("Invalid email or password");
     }
 
-    const issued = await this.tokens.issueAccessToken({ id: user.id, role: user.role });
-    return { user: toPublicUser(user), ...issued };
+    const [issued, refreshToken] = await Promise.all([
+      this.tokens.issueAccessToken({ id: user.id, role: user.role }),
+      this.refreshTokens.issue(user.id, this.opts.refreshTokenTtlSeconds),
+    ]);
+    return { user: toPublicUser(user), refreshToken, ...issued };
+  }
+
+  /**
+   * Rotation with reuse detection (OAuth 2.0 Security BCP, section 4.14):
+   *   - every refresh consumes the presented token and issues a new one
+   *   - presenting a token that was ALREADY consumed means either the user or
+   *     an attacker holds a copy; we cannot tell which, so the whole family
+   *     (that device's session) is revoked and both must log in again
+   */
+  async refresh(rawToken: string): Promise<SessionResult> {
+    const stored = await this.refreshTokens.findByRaw(rawToken);
+    if (!stored) {
+      throw new UnauthorizedError("Invalid refresh token");
+    }
+
+    if (stored.revokedAt !== null || stored.replacedById !== null) {
+      const revoked = await this.refreshTokens.revokeFamily(stored.familyId);
+      this.logger.warn(
+        { userId: stored.userId, familyId: stored.familyId, revoked },
+        "refresh token reuse detected, family revoked",
+      );
+      throw new UnauthorizedError("Session revoked, please sign in again");
+    }
+
+    if (stored.expiresAt.getTime() <= Date.now()) {
+      throw new UnauthorizedError("Refresh token expired");
+    }
+
+    const next = await this.refreshTokens.rotate(stored, this.opts.refreshTokenTtlSeconds);
+    if (!next) {
+      // Lost the race to a concurrent refresh with the same token: same
+      // treatment as reuse, because that is what it is.
+      await this.refreshTokens.revokeFamily(stored.familyId);
+      throw new UnauthorizedError("Session revoked, please sign in again");
+    }
+
+    const issued = await this.tokens.issueAccessToken({ id: stored.user.id, role: stored.user.role });
+    return { user: toPublicUser(stored.user), refreshToken: next, ...issued };
+  }
+
+  /** Logout = revoke this device's family. Unknown token: nothing to do, still 204. */
+  async logout(rawToken: string): Promise<void> {
+    const stored = await this.refreshTokens.findByRaw(rawToken);
+    if (stored) {
+      await this.refreshTokens.revokeFamily(stored.familyId);
+    }
   }
 }

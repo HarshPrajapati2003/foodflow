@@ -16,6 +16,16 @@ export const envSchema = baseEnvSchema.extend({
   // 15 minutes. Short on purpose: a stolen access token is useful only briefly.
   // Longevity comes from refresh tokens (3.3), which CAN be revoked.
   ACCESS_TOKEN_TTL_SECONDS: z.coerce.number().int().min(60).max(3600).default(900),
+  // 30 days. Long-lived because it CAN be revoked (database row), unlike the access token.
+  REFRESH_TOKEN_TTL_SECONDS: z.coerce
+    .number()
+    .int()
+    .min(3600)
+    .max(90 * 24 * 3600)
+    .default(30 * 24 * 3600),
+  // Secure cookies are only sent over HTTPS. Defaults to "production => true".
+  // Set to false ONLY for the local compose stack, which is production-mode behind plain-http nginx until Phase 11 (TLS).
+  COOKIE_SECURE: z.stringbool().optional(),
 });
 
 export type Env = z.infer<typeof envSchema>;

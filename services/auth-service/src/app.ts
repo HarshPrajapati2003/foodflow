@@ -1,3 +1,4 @@
+import cookieParser from "cookie-parser";
 import express, { type Express } from "express";
 import type { Logger } from "@foodflow/logger";
 import {
@@ -12,6 +13,7 @@ import { authRouter } from "./auth/auth-router.js";
 import { AuthService } from "./auth/auth-service.js";
 import type { Db } from "./db.js";
 import { jwksRouter } from "./tokens/jwks-router.js";
+import { RefreshTokenRepository } from "./tokens/refresh-token-repository.js";
 import type { TokenService } from "./tokens/token-service.js";
 import { UserRepository } from "./users/user-repository.js";
 
@@ -19,6 +21,8 @@ export interface AppDeps {
   logger: Logger;
   db: Db;
   tokens: TokenService;
+  refreshTokenTtlSeconds: number;
+  secureCookies: boolean;
   readinessChecks?: Record<string, HealthCheck>;
   version?: string;
 }
@@ -44,13 +48,17 @@ export function createApp(deps: AppDeps): Express {
   app.use(jwksRouter(deps.tokens));
 
   app.use(express.json({ limit: "100kb" }));
+  app.use(cookieParser()); // req.cookies; unsigned, the refresh token is random already
 
   // Composition root: the one place that wires layers together.
-  // db -> repository -> service -> router. No global singletons, so tests can
+  // db -> repositories -> service -> router. No global singletons, so tests can
   // hand in a different db or an in-memory signing key.
   const users = new UserRepository(deps.db);
-  const auth = new AuthService(users, deps.tokens);
-  app.use("/auth", authRouter(auth));
+  const refreshTokens = new RefreshTokenRepository(deps.db);
+  const auth = new AuthService(users, refreshTokens, deps.tokens, deps.logger, {
+    refreshTokenTtlSeconds: deps.refreshTokenTtlSeconds,
+  });
+  app.use("/auth", authRouter(auth, { secureCookies: deps.secureCookies }));
 
   app.use(notFoundHandler());
   app.use(errorHandler(deps.logger));

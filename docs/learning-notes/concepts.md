@@ -348,4 +348,31 @@ deterministic, so rotation = publish two kids, switch signing, retire the old on
 `importPKCS8` returns a key that cannot be exported unless `{ extractable: true }` is passed; deriving the public
 JWK needs that. "Extractable" governs the export API only; the private key never leaves the process either way.
 
+### Refresh tokens: opaque, hashed, rotated (Milestone 3.3)
+The access token is short-lived and unrevocable; the refresh token is the long-lived credential and must be
+revocable, so it is a database row. It is OPAQUE (32 random bytes, no claims) and stored as SHA-256: a leaked
+table gives nothing. SHA-256, not argon2, because 256 random bits cannot be brute-forced; slow hashing is for
+low-entropy human passwords. Code: `src/tokens/refresh-token-repository.ts`, `src/auth/auth-service.ts`.
+
+### Rotation and reuse detection
+Every `POST /auth/refresh` consumes the presented token and issues a successor in the same *family* (one login on
+one device). Presenting a token that was already consumed means two parties hold it, and we cannot tell which one
+is the attacker, so the whole family is revoked and both must sign in again (OAuth 2.0 Security BCP 4.14).
+Verified through nginx: login, refresh (200, new cookie), replay old cookie (401 "Session revoked"), then the
+legitimate new cookie is also 401, table shows 0 live rows. The reuse event is logged at warn with userId and
+familyId: that is a security signal, not noise.
+
+### Optimistic concurrency instead of row locks
+Two concurrent refreshes with the same token both read "unused". `rotate()` claims the row with
+`updateMany({ where: { id, replacedById: null, revokedAt: null } })` inside a transaction; exactly one UPDATE
+matches, the other gets count 0 and is treated as reuse. No `SELECT ... FOR UPDATE`, no lock wait. `replacedById`
+is a plain uuid rather than a foreign key because it is written before the successor row exists.
+
+### Where tokens live in the browser
+Access token: JSON body, kept in memory by the SPA, sent as `Authorization: Bearer`. Refresh token: cookie with
+`HttpOnly` (JavaScript cannot read it, so XSS cannot steal it), `SameSite=Strict` (never sent on cross-site
+requests, which neutralises CSRF for these routes), `Path=/auth` (never sent anywhere else), `Secure` in
+production. `COOKIE_SECURE=false` exists only because the compose stack speaks plain http until Phase 11.
+Logout clears the cookie and revokes the family; it is idempotent (204 twice).
+
 *(entries continue as we build)*

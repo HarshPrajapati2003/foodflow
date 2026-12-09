@@ -145,6 +145,8 @@ services:
       JWT_PRIVATE_KEY_FILE: /run/secrets/jwt_private_key
       JWT_ISSUER: foodflow-auth
       JWT_AUDIENCE: foodflow-api
+      # Plain http until Phase 11 (TLS at nginx). Secure cookies would never come back.
+      COOKIE_SECURE: "false"
     secrets:
       - jwt_private_key
     expose:

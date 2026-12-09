@@ -3,6 +3,7 @@ import request from "supertest";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createLogger } from "@foodflow/logger";
 import { createApp } from "./app.js";
+import { REFRESH_COOKIE } from "./auth/auth-router.js";
 import { createDb } from "./db.js";
 import { TokenService } from "./tokens/token-service.js";
 
@@ -22,16 +23,28 @@ beforeAll(async () => {
     audience: "foodflow-api-test",
     accessTokenTtlSeconds: 900,
   });
-  app = createApp({ logger, db, tokens });
+  app = createApp({ logger, db, tokens, refreshTokenTtlSeconds: 3600, secureCookies: false });
 });
 
 beforeEach(async () => {
-  await db.user.deleteMany();
+  await db.user.deleteMany(); // cascades to refresh_tokens
 });
 
 afterAll(async () => {
   await db.$disconnect();
 });
+
+/** Pull the raw Set-Cookie header for our refresh cookie out of a response. */
+function refreshCookieOf(res: request.Response): string {
+  const header = res.headers["set-cookie"] as unknown;
+  const list = Array.isArray(header) ? (header as string[]) : typeof header === "string" ? [header] : [];
+  const cookie = list.find((c) => c.startsWith(`${REFRESH_COOKIE}=`));
+  if (!cookie) throw new Error("refresh cookie not set");
+  return cookie;
+}
+
+/** "name=value; Path=/auth; HttpOnly" -> "name=value", what a browser would send back. */
+const cookiePair = (setCookie: string): string => setCookie.split(";")[0] ?? "";
 
 describe("POST /auth/register", () => {
   it("creates a user, normalises the email, hides the hash, defaults the role", async () => {
@@ -84,6 +97,7 @@ describe("POST /auth/login", () => {
     expect(res.body.data.user.email).toBe("ada@example.com");
     expect(res.body.data.tokenType).toBe("Bearer");
     expect(res.body.data.expiresIn).toBe(900);
+    expect(res.body.data).not.toHaveProperty("refreshToken"); // cookie only, never in the body
 
     // Exactly what the gateway will do: fetch JWKS over HTTP, verify locally.
     const jwksRes = await request(app).get("/.well-known/jwks.json");
@@ -94,6 +108,16 @@ describe("POST /auth/login", () => {
     });
     expect(payload.sub).toBe(res.body.data.user.id);
     expect(payload["role"]).toBe("CUSTOMER");
+  });
+
+  it("sets the refresh token as an HttpOnly, SameSite=Strict cookie scoped to /auth", async () => {
+    const res = await request(app).post("/auth/login").send(goodBody);
+    const cookie = refreshCookieOf(res);
+
+    expect(cookie).toMatch(/HttpOnly/i);
+    expect(cookie).toMatch(/SameSite=Strict/i);
+    expect(cookie).toMatch(/Path=\/auth/i);
+    expect(cookie).not.toMatch(/Secure/i); // secureCookies: false in this test (plain http)
   });
 
   it("answers identically for a wrong password and an unknown email (no enumeration)", async () => {
@@ -112,5 +136,56 @@ describe("POST /auth/login", () => {
       message: body.error.message,
     });
     expect(strip(wrongPassword.body)).toEqual(strip(unknownEmail.body));
+  });
+});
+
+describe("POST /auth/refresh and /auth/logout", () => {
+  let loginCookie: string;
+
+  beforeEach(async () => {
+    await request(app).post("/auth/register").send(goodBody);
+    loginCookie = cookiePair(refreshCookieOf(await request(app).post("/auth/login").send(goodBody)));
+  });
+
+  it("rotates: returns a new access token and a DIFFERENT refresh cookie", async () => {
+    const res = await request(app).post("/auth/refresh").set("Cookie", loginCookie);
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.accessToken).toBeTypeOf("string");
+    expect(cookiePair(refreshCookieOf(res))).not.toBe(loginCookie);
+  });
+
+  it("rejects a missing cookie with 401", async () => {
+    const res = await request(app).post("/auth/refresh");
+    expect(res.status).toBe(401);
+    expect(res.body.error.code).toBe("UNAUTHORIZED");
+  });
+
+  it("reuse of an already-rotated token revokes the whole family", async () => {
+    const first = await request(app).post("/auth/refresh").set("Cookie", loginCookie);
+    const secondCookie = cookiePair(refreshCookieOf(first));
+
+    // Replay the OLD cookie: attacker (or a buggy client) presenting a consumed token.
+    const replay = await request(app).post("/auth/refresh").set("Cookie", loginCookie);
+    expect(replay.status).toBe(401);
+
+    // The legitimate successor is now dead too: the user must log in again.
+    const successor = await request(app).post("/auth/refresh").set("Cookie", secondCookie);
+    expect(successor.status).toBe(401);
+
+    const live = await db.refreshToken.count({ where: { revokedAt: null } });
+    expect(live).toBe(0);
+  });
+
+  it("logout clears the cookie, revokes the session, and is idempotent", async () => {
+    const out = await request(app).post("/auth/logout").set("Cookie", loginCookie);
+    expect(out.status).toBe(204);
+    expect(refreshCookieOf(out)).toMatch(/Expires=Thu, 01 Jan 1970/);
+
+    const afterLogout = await request(app).post("/auth/refresh").set("Cookie", loginCookie);
+    expect(afterLogout.status).toBe(401);
+
+    const again = await request(app).post("/auth/logout").set("Cookie", loginCookie);
+    expect(again.status).toBe(204);
   });
 });

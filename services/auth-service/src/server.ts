@@ -34,6 +34,10 @@ async function main(): Promise<void> {
     logger,
     db,
     tokens,
+    refreshTokenTtlSeconds: env.REFRESH_TOKEN_TTL_SECONDS,
+    // Secure cookies need HTTPS. Nginx terminates TLS in Phase 11; until then the
+    // compose stack (production mode, plain http) sets COOKIE_SECURE=false explicitly.
+    secureCookies: env.COOKIE_SECURE ?? env.NODE_ENV === "production",
     version: process.env["APP_VERSION"] ?? "dev",
     readinessChecks: {
       lifecycle: () => {

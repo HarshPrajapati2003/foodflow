@@ -29,5 +29,29 @@ model User {
   createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt    DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
 
+  refreshTokens RefreshToken[]
+
   @@map("users")
+}
+
+// One row per refresh token ever issued. Never the token itself: only its SHA-256.
+// A "family" is one login session on one device: the first token and every
+// rotation that descends from it. Reuse of an already-rotated token revokes the
+// whole family, because we cannot tell whether the attacker or the user replayed it.
+model RefreshToken {
+  id           String    @id @default(uuid(7)) @db.Uuid
+  tokenHash    String    @unique @map("token_hash") @db.Char(64)
+  userId       String    @map("user_id") @db.Uuid
+  user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  familyId     String    @map("family_id") @db.Uuid
+  expiresAt    DateTime  @map("expires_at") @db.Timestamptz(3)
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  revokedAt    DateTime? @map("revoked_at") @db.Timestamptz(3)
+  // Set when this token was rotated. Plain uuid, not a relation: we write it
+  // BEFORE the successor row exists (see rotate()), which a FK would forbid.
+  replacedById String?   @map("replaced_by_id") @db.Uuid
+
+  @@index([familyId])
+  @@index([userId])
+  @@map("refresh_tokens")
 }
