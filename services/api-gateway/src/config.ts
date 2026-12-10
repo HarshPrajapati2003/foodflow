@@ -27,6 +27,23 @@ export const envSchema = baseEnvSchema.extend({
   AUTH_RATE_LIMIT_WINDOW_SECONDS: z.coerce.number().int().min(1).default(60),
   /** Redis unreachable: allow requests (availability) or refuse them (strictness). */
   RATE_LIMIT_FAIL_OPEN: z.stringbool().default(true),
+
+  /**
+   * Browser origins allowed to call the API, comma-separated, exact match
+   * (scheme://host[:port], no path). Empty disables CORS entirely: non-browser
+   * clients never need it. Also the allowlist for cross-site writes.
+   */
+  CORS_ALLOWED_ORIGINS: z
+    .string()
+    .default("")
+    .transform((raw) => raw.split(",").map((s) => s.trim()).filter((s) => s.length > 0))
+    .pipe(
+      z.array(
+        z.string().regex(/^https?:\/\/[^/\s]+$/, "origin must be scheme://host[:port] without a path"),
+      ),
+    ),
+  /** Largest request body forwarded to any service. Nginx caps at 1m; this holds when nginx is absent (tests, host dev). */
+  MAX_BODY_BYTES: z.coerce.number().int().min(1024).default(1_048_576),
 });
 
 export type Env = z.infer<typeof envSchema>;

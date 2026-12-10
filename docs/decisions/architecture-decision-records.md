@@ -140,6 +140,27 @@ log is exact where exactness matters and cheap because those limits are small.
 NATs; Phase 7/9 may add per-route cost weights and backend-aware load shedding. Keys carry TTLs; `noeviction`
 stays.
 
+## ADR-021: Browser security at the gateway: explicit headers, CORS allowlist with credentials, Origin-check CSRF posture, JSON-only envelope
+
+**Context.** A SPA (Phase 10) will call the API from another origin with a `SameSite=Strict` refresh cookie;
+responses must be safe if a browser ever renders them; the gateway is the one place every request passes.
+**Options.** Helmet defaults vs an explicit header set; `cors` package vs hand-rolled; CSRF via synchroniser
+tokens, double-submit cookie, `Origin` check, or SameSite alone; body validation at the gateway vs services only.
+**Decision.** Explicit Helmet config for an API (`default-src 'none'`, `nosniff`, `DENY`, HSTS, `no-referrer`,
+CORP). Hand-rolled CORS: exact-origin allowlist (`CORS_ALLOWED_ORIGINS`), credentials on, `Vary: Origin`,
+preflights answered at the gateway, rate-limit headers exposed. CSRF: header-borne access token +
+`SameSite=Strict` cookie + gateway refusal of unsafe methods whose `Origin` is not ours or allowed; no CSRF
+tokens. Envelope guard: allowed methods, URL length, dot-segment-free paths, `Content-Length` cap, JSON-only
+bodies, plus a streaming byte cap in the proxy; nginx returns the same JSON shape for its own `413`.
+**Why.** Helmet defaults assume HTML; naming each header makes each one a decision. The CORS logic is 40 lines
+and every line is a browser rule worth knowing. Synchroniser tokens add server state and SPA plumbing to defend
+against a request class our token placement already excludes. Envelope checks at the edge are cheaper than in
+every service and make path-confusion impossible by construction.
+**Consequences.** Non-JSON endpoints (file uploads) will need a per-route opt-out of the `415` rule. A SPA on a
+different *site* would need `SameSite=None` cookies and would then rely on the Origin check as the primary CSRF
+defence. HSTS is inert until TLS (Phase 11); `includeSubDomains` must be reviewed before any non-TLS subdomain
+goes live.
+
 ## ADR-011: Transactional Outbox + idempotent consumers for at-least-once delivery
 
 **Context.** The dual-write problem: writing to PostgreSQL and publishing to Kafka cannot be made atomic directly.

@@ -185,6 +185,10 @@ services:
       AUTH_RATE_LIMIT: 10
       AUTH_RATE_LIMIT_WINDOW_SECONDS: 60
       RATE_LIMIT_FAIL_OPEN: "true"
+      # Browser origins allowed by CORS and by the cross-site write check (Vite dev server).
+      CORS_ALLOWED_ORIGINS: http://localhost:5173
+      # Same wall as nginx client_max_body_size, enforced again in case nginx is bypassed.
+      MAX_BODY_BYTES: 1048576
     expose:
       - "4000"
     depends_on:

@@ -10,6 +10,10 @@ import {
   type HealthCheck,
 } from "@foodflow/common";
 import { authenticate } from "./auth/authenticate.js";
+import { cors } from "./hardening/cors.js";
+import { rejectCrossSiteWrites } from "./hardening/origin-check.js";
+import { requestGuard } from "./hardening/request-guard.js";
+import { securityHeaders } from "./hardening/security-headers.js";
 import type { TokenVerifier } from "./auth/token-verifier.js";
 import { proxy } from "./proxy.js";
 import type { RateLimiter, RateLimitPolicy } from "./rate-limit/limiter.js";
@@ -27,14 +31,20 @@ export interface AppDeps {
   createLimiter: (policy: RateLimitPolicy) => RateLimiter;
   defaultRateLimit: RateLimitPolicy;
   rateLimitFailOpen?: boolean;
+  /** Exact browser origins allowed by CORS and by the cross-site write check. Empty = no browser clients. */
+  corsAllowedOrigins?: readonly string[];
+  /** Hard cap on forwarded request bodies. */
+  maxBodyBytes?: number;
   readinessChecks?: Record<string, HealthCheck>;
   version?: string;
 }
 
 /**
  * Request path through the gateway:
- *   request id → access log → health probes → route match → authenticate
- *   → strip/stamp identity headers → stream to upstream → stream back
+ *   request id → access log → security headers → health probes → CORS
+ *   (preflights end here) → request guard → cross-site write check
+ *   → route match → authenticate → strip/stamp identity headers
+ *   → rate limit → stream to upstream → stream back
  *
  * Deliberately absent: express.json(), cookie parsing, any business logic.
  * The gateway reads headers and the path; it never interprets bodies.
@@ -47,6 +57,7 @@ export function createApp(deps: AppDeps): Express {
 
   app.use(requestContext(deps.logger));
   app.use(requestLogger());
+  app.use(securityHeaders()); // early, so error responses carry them too
 
   app.use(
     healthRouter({
@@ -54,6 +65,12 @@ export function createApp(deps: AppDeps): Express {
       ...(deps.version !== undefined ? { version: deps.version } : {}),
     }),
   );
+
+  const allowedOrigins = deps.corsAllowedOrigins ?? [];
+  const maxBodyBytes = deps.maxBodyBytes ?? 1_048_576;
+  app.use(cors({ allowedOrigins })); // before the guard: rejections must be readable by the SPA
+  app.use(requestGuard({ maxBodyBytes }));
+  app.use(rejectCrossSiteWrites({ allowedOrigins }));
 
   // Route table lookup, then the auth policy that route declares.
   app.use((req, res, next) => {
@@ -81,7 +98,7 @@ export function createApp(deps: AppDeps): Express {
   };
   app.use(rateLimit({ limiterFor, failOpen: deps.rateLimitFailOpen ?? true }));
 
-  app.use(proxy({ agent: deps.agent, timeoutMs: deps.upstreamTimeoutMs }));
+  app.use(proxy({ agent: deps.agent, timeoutMs: deps.upstreamTimeoutMs, maxBodyBytes }));
 
   app.use(notFoundHandler());
   app.use(errorHandler(deps.logger));

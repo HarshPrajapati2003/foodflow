@@ -3,7 +3,7 @@ import http, {
   type IncomingHttpHeaders,
   type OutgoingHttpHeaders,
 } from "node:http";
-import { pipeline } from "node:stream";
+import { pipeline, Transform } from "node:stream";
 import type { RequestHandler } from "express";
 import { AppError } from "@foodflow/common";
 import "./express-augment.js";
@@ -13,6 +13,11 @@ export interface ProxyOptions {
   agent: Agent;
   /** Idle time (connect, waiting for headers, or between body chunks) before we answer 504. */
   timeoutMs: number;
+  /**
+   * Hard cap on forwarded body bytes. Content-Length is checked up front by the
+   * request guard; this catches chunked bodies, which declare no length at all.
+   */
+  maxBodyBytes?: number;
 }
 
 /**
@@ -96,6 +101,8 @@ export function proxy(opts: ProxyOptions): RequestHandler {
           "Upstream did not respond in time",
           "timeout",
         );
+      } else if (err instanceof BodyTooLargeError) {
+        fail(413, "PAYLOAD_TOO_LARGE", err.message, "body cap");
       } else {
         // ECONNREFUSED (process down), ENOTFOUND (DNS), ECONNRESET (died mid-request)...
         fail(
@@ -130,15 +137,20 @@ export function proxy(opts: ProxyOptions): RequestHandler {
       if (!res.writableFinished) upstreamReq.destroy();
     });
 
-    // Stream the request body (if any) to the upstream. For GET this just ends the request.
-    pipeline(req, upstreamReq, (err) => {
+    // Stream the request body (if any) to the upstream, counting bytes on the
+    // way. For GET this just ends the request.
+    pipeline(req, byteCap(opts.maxBodyBytes ?? Infinity), upstreamReq, (err) => {
       if (err && !settled) {
-        fail(
-          502,
-          "BAD_GATEWAY",
-          "Failed to forward request",
-          (err as NodeJS.ErrnoException).code ?? err.message,
-        );
+        if (err instanceof BodyTooLargeError) {
+          fail(413, "PAYLOAD_TOO_LARGE", err.message, "body cap");
+        } else {
+          fail(
+            502,
+            "BAD_GATEWAY",
+            "Failed to forward request",
+            (err as NodeJS.ErrnoException).code ?? err.message,
+          );
+        }
       }
     });
   };
@@ -149,6 +161,29 @@ class UpstreamTimeoutError extends Error {
     super("upstream timeout");
     this.name = "UpstreamTimeoutError";
   }
+}
+
+class BodyTooLargeError extends Error {
+  constructor(max: number) {
+    super(`Request body exceeds ${max} bytes`);
+    this.name = "BodyTooLargeError";
+  }
+}
+
+/**
+ * Pass-through stream that fails once more than `max` bytes have gone by.
+ * Destroying it mid-pipeline tears down the upstream request as well: the
+ * service sees a truncated body and discards it, and the client gets 413.
+ */
+function byteCap(max: number): Transform {
+  let seen = 0;
+  return new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      seen += chunk.length;
+      if (seen > max) callback(new BodyTooLargeError(max));
+      else callback(null, chunk);
+    },
+  });
 }
 
 /** Client → upstream: drop hop-by-hop, point Host at the upstream, remember the public host. */

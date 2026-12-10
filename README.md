@@ -88,6 +88,10 @@ declares an auth mode (`public` / `optional` / `required`) and, for writes and a
 Services re-check roles themselves (`requireRole` in `@foodflow/common`). The first ADMIN is promoted by SQL,
 never through the API. The gateway also rate-limits in Redis: 60-burst / 2 per second token bucket per user or
 IP, and 10 per minute per IP on login and register (429 with `Retry-After`; fail-open if Redis is down).
+Browser hardening lives in [services/api-gateway/src/hardening/](services/api-gateway/src/hardening/): security
+headers on every response, CORS for the origins in `CORS_ALLOWED_ORIGINS` (credentials on, preflights answered
+at the gateway), a `403 CROSS_SITE_REQUEST` for writes from any other browser origin, and an envelope guard
+(JSON-only bodies, 1 MiB cap, no dot-segment paths, `405` for unrouted methods).
 
 `pnpm test` runs every package and service test. `pnpm infra:down` stops containers and keeps data;
 `docker compose down -v` wipes the volumes and re-runs the database init script.

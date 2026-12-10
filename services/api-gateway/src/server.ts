@@ -68,6 +68,8 @@ function main(): void {
       refillPerSecond: env.RATE_LIMIT_REFILL_PER_SECOND,
     },
     rateLimitFailOpen: env.RATE_LIMIT_FAIL_OPEN,
+    corsAllowedOrigins: env.CORS_ALLOWED_ORIGINS,
+    maxBodyBytes: env.MAX_BODY_BYTES,
     version: process.env["APP_VERSION"] ?? "dev",
     readinessChecks: {
       lifecycle: () => {
@@ -94,6 +96,7 @@ function main(): void {
       {
         port: env.PORT,
         jwksUrl: env.JWKS_URL,
+        corsAllowedOrigins: env.CORS_ALLOWED_ORIGINS,
         routes: buildRoutes(env).map(
           (r) => `${r.prefix} → ${r.target} [${r.auth}]`,
         ),

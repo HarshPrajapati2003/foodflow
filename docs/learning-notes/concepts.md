@@ -535,4 +535,64 @@ client is tuned to fail *fast* (no offline queue, 250 ms command timeout): a lim
 than either choice. Redis runs with `maxmemory-policy noeviction`; limiter keys carry a TTL so they cannot fill
 it, and if something else did, writes would fail and the gateway would fail open rather than silently drop limits.
 
+### Security headers: telling the browser what NOT to do (Milestone 3.7)
+Every response from the gateway now carries a short set of headers that only browsers act on. For a JSON API most
+of Helmet's defaults are noise (they protect HTML pages), so each one is explicit in
+`services/api-gateway/src/hardening/security-headers.ts`. The one that closes a real hole is
+`X-Content-Type-Options: nosniff`: without it, a browser may "sniff" a JSON body that contains `<script>` and run
+it as HTML. `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'` and `X-Frame-Options: DENY`
+say an API response may load nothing and may not be framed. `Strict-Transport-Security` is ignored over plain
+HTTP, so it is harmless today and switches itself on the day nginx terminates TLS. The headers are set with
+`setHeader()` before the proxy runs; Node merges them into the `writeHead()` the proxy issues, which is why they
+appear on streamed upstream responses without the services knowing.
+
+### CORS: the browser enforces it, the server only describes the policy
+Same-origin policy stops `https://evil.example` from *reading* a response from our API. CORS is the mechanism
+by which our API grants exceptions, one exact origin at a time. Two facts that matter for a credentialed API:
+`Access-Control-Allow-Origin: *` is forbidden together with `Allow-Credentials: true`, and we need credentials
+because the refresh cookie must travel on `/auth/refresh`. So the gateway echoes the request's `Origin` back only
+if it is in `CORS_ALLOWED_ORIGINS`, and adds `Vary: Origin` so no cache ever serves origin A's grant to origin B.
+Preflights (`OPTIONS` + `Access-Control-Request-Method`) are answered at the gateway and never proxied: they carry
+no credentials, so they must not meet auth, and they are policy, which the gateway owns. A preflight from an
+unknown origin gets `204` with no CORS headers; the browser does the refusing. `Access-Control-Expose-Headers`
+is the list of response headers JavaScript may read: by default everything but a few basics is hidden, which is
+why the `RateLimit-*` headers and `X-Request-ID` are named there explicitly.
+
+### Same-origin vs same-site, and why the Strict cookie still works
+Origin = scheme + host + port. Site = registrable domain (`foodflow.com`) plus scheme. `localhost:5173` and
+`localhost:8000` are different *origins* but the same *site*, exactly like `app.foodflow.com` and
+`api.foodflow.com` will be. `SameSite=Strict` is a *site* rule, so the refresh cookie flows from the SPA to the
+API, while CORS, an *origin* rule, still needs the allowlist. Keep those two words apart and most CORS/cookie
+confusion disappears.
+
+### CSRF posture: why there is no CSRF token
+CSRF works when a browser attaches credentials automatically to a request a hostile page triggered. Our design
+has three layers, none of them a synchroniser token. (1) The access token is sent in an `Authorization` header;
+a cross-site page cannot set that header without a CORS grant, so every normal API write is immune by
+construction. (2) The only cookie-authenticated endpoints, `/auth/refresh` and `/auth/logout`, use a
+`SameSite=Strict` cookie, which the browser withholds on cross-site requests. (3) The gateway refuses any unsafe
+method whose `Origin` header is neither our own origin nor an allowed SPA origin (`origin-check.ts`,
+`403 CROSS_SITE_REQUEST`). Browsers always send `Origin` on cross-origin writes, so this catches the cases a
+future `SameSite=Lax` relaxation would open. Requests with no `Origin` (curl, mobile apps, servers) pass: they
+carry no ambient cookies, so CSRF does not apply to them. Finally, bodies must be `application/json`
+(`415` otherwise); an HTML `<form>` can only send urlencoded, multipart or text/plain, which kills form-based
+CSRF as a side effect.
+
+### Validating the envelope, not the body
+The gateway never parses a body, so its validation is about the *envelope*: method, path, size, media type.
+`request-guard.ts` rejects methods we never route (`405` with `Allow`), URLs over 2 k (`414`), paths containing
+dot-segments raw or percent-encoded (`400 INVALID_PATH`), declared `Content-Length` over the cap (`413`, before
+a single body byte is read) and non-JSON bodies (`415`). The dot-segment rule exists because the route decision
+and the upstream must see the *same* path: nginx passes the request URI unnormalised when `proxy_pass` has no
+URI part (verified with `curl --path-as-is`), and a framework that normalised `/restaurants/../auth/admin/users`
+differently from our matcher would let a public-route decision reach an admin handler. Refusing ambiguity is
+cheaper than resolving it. Browsers normalise dot-segments before sending, so these tests use a raw TCP socket.
+
+### Content-Length lies; count the bytes
+A `Content-Length` check is bypassed by `Transfer-Encoding: chunked`, which declares no length. The proxy pipes
+the body through a 20-line `Transform` that counts bytes and destroys the pipeline past `MAX_BODY_BYTES`; the
+upstream sees a truncated body and discards it, the client gets `413`. In the compose stack nginx's
+`client_max_body_size 1m` fires first (now with the JSON error shape); the gateway's cap is for host dev, tests,
+and any future path that bypasses nginx. Same number in both places, on purpose.
+
 *(entries continue as we build)*
