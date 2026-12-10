@@ -189,3 +189,32 @@ describe("POST /auth/refresh and /auth/logout", () => {
     expect(again.status).toBe(204);
   });
 });
+
+describe("GET /auth/me", () => {
+  it("returns the caller identified by the gateway headers", async () => {
+    const reg = await request(app).post("/auth/register").send(goodBody);
+    const res = await request(app)
+      .get("/auth/me")
+      .set("x-user-id", reg.body.data.user.id)
+      .set("x-user-role", "CUSTOMER");
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.user.email).toBe("ada@example.com");
+    expect(res.body.data.user).not.toHaveProperty("passwordHash");
+    expect(res.headers["cache-control"]).toBe("no-store");
+  });
+
+  it("is 401 without the identity headers", async () => {
+    const res = await request(app).get("/auth/me");
+    expect(res.status).toBe(401);
+    expect(res.body.error.code).toBe("UNAUTHORIZED");
+  });
+
+  it("is 401 when the identified account no longer exists", async () => {
+    const res = await request(app)
+      .get("/auth/me")
+      .set("x-user-id", "019b0000-0000-7000-8000-000000000000")
+      .set("x-user-role", "CUSTOMER");
+    expect(res.status).toBe(401);
+  });
+});

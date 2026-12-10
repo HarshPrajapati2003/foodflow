@@ -375,4 +375,68 @@ requests, which neutralises CSRF for these routes), `Path=/auth` (never sent any
 production. `COOKIE_SECURE=false` exists only because the compose stack speaks plain http until Phase 11.
 Logout clears the cookie and revokes the family; it is idempotent (204 twice).
 
+### API Gateway: one place that verifies tokens (Milestone 3.4)
+`services/api-gateway` is a plain Express service and the only upstream nginx knows. It owns the route table
+(`src/routes.ts`): prefix → service URL → auth mode. Everything not in the table is a 404 at the gateway, so the
+table *is* the public API surface. Nginx stays a dumb edge (TLS, request ids, buffering, body caps); the gateway
+does the work that needs code: verify JWTs, decide per-route policy, stamp identity, later RBAC and rate limits.
+Alternatives: nginx `auth_request` to a verify endpoint (one extra round trip per request), Lua/njs in nginx
+(logic hidden in a config language), Kong/Envoy/Traefik (hide exactly what we want to learn).
+
+### Verification is local, keys are remote
+The gateway never calls auth-service to check a token. It fetches `/.well-known/jwks.json` once (jose
+`createRemoteJWKSet`), caches the keys in memory, and verifies signatures itself. It refetches only on an unknown
+`kid` (key rotation) with a cooldown, and after `cacheMaxAge`. Verified in the outage drill: with auth-service
+stopped, `/restaurants` with a valid token still answered 200, because the keys were cached; `/auth/me` answered
+502 because *that* upstream was down, not because verification failed. The checks, in order: `algorithms:
+["RS256"]` (kills `alg: none` and HS256 confusion attacks), signature against the `kid`, `exp`/`nbf` with 5 s
+tolerance, exact `iss` and `aud`, then the claims we need (`sub`, `role`) exist with the right type.
+
+### 401 vs 503, and why the error code matters
+"Your token is bad" and "I cannot check right now" are different situations: the client should re-login for the
+first and retry for the second. So a JWKS timeout or fetch failure maps to 503 SERVICE_UNAVAILABLE, an expired
+token to 401 TOKEN_EXPIRED, everything else bad to one generic 401 INVALID_TOKEN (details would only help an
+attacker tune a forgery). `WWW-Authenticate: Bearer realm="foodflow"` on 401 per RFC 6750, with
+`error="invalid_token"` only when credentials were actually sent.
+
+### Three auth modes per route
+`public` ignores the Authorization header entirely. Reason: SPAs attach a stale Bearer to *every* request; if
+`/auth/refresh` verified it, the call meant to fix an expired token would fail with TOKEN_EXPIRED. `optional`
+allows anonymous callers but a token that *is* sent must be valid; silently downgrading an invalid token to
+"anonymous" hides bugs and attacks. `required` is the obvious one. Longest prefix wins, so `/auth/me`
+(required) beats `/auth` (public).
+
+### Identity propagation: trusted headers, not re-verified tokens
+After verifying, the gateway deletes any client-sent `x-user-id` / `x-user-role` (always, even on public routes),
+sets them from the verified claims, and deletes `Authorization` so services never see a token. Services read the
+headers with `userContext()` from `@foodflow/common` and get `req.user`. This is safe only because services are
+never reachable except through the gateway (compose `expose`, never `ports`). If that boundary ever weakens, the
+gateway must sign what it forwards (or the mesh must use mTLS). Verified: a request carrying a valid token plus a
+spoofed `x-user-role: ADMIN` reached auth-service with the role from the token.
+
+### A reverse proxy in 80 lines
+`src/proxy.ts` is hand-rolled on `node:http` because the maintained proxy library needs Node ≥ 22.15 (host has
+22.14) and the older one sits on an abandoned upstream; and because every line is a concept: request and response
+bodies are *piped*, never buffered (no `express.json()` in the gateway; a parser would cap uploads and
+re-serialise); hop-by-hop headers (`Connection`, `Transfer-Encoding`, `Upgrade`...) describe one TCP hop and
+must be dropped on each side; `Host` is rewritten to the upstream and the original kept in `X-Forwarded-Host`;
+a keep-alive `http.Agent` pools connections to all upstreams with an idle timeout (60 s) *below* the services'
+`keepAliveTimeout` (65 s) so we never write into a socket the service just closed. Errors: ECONNREFUSED,
+ENOTFOUND, EAI_AGAIN (a stopped container disappears from Docker DNS) → 502 BAD_GATEWAY; idle timeout → 504
+GATEWAY_TIMEOUT (Node only *emits* `timeout`; the request must be destroyed by hand). Upstream host and socket
+error code go to the log, never into the client body. If the client disconnects, the upstream request is
+destroyed so nobody works for a reader that left.
+
+### Node resolves per connection, nginx once at startup
+Restarting auth-service needed no gateway restart and no nginx restart: Node's `http.request` resolves the upstream
+name for each new connection, so it picks up a recreated container's new IP. Nginx resolves `upstream` names once
+at startup (the stale-IP problem from 2.6), which is why nginx now has exactly one upstream (the gateway) and the
+gateway owns the service-level routing.
+
+### Readiness that includes a dependency
+The gateway's `/health/ready` fetches the JWKS. While auth-service was down it answered 503 even though cached keys
+kept verification working; liveness stayed 200 so Docker did not restart it. Trade-off: strict readiness is
+honest about "I could not verify a token signed with a *new* key", but a load balancer that polls readiness would
+drain a gateway that is 95% functional. Revisited in 8.3 (health checks and upstream removal).
+
 *(entries continue as we build)*

@@ -1,4 +1,5 @@
 import type { Logger } from "@foodflow/logger";
+import type { AuthenticatedUser } from "./user-context.js";
 
 /**
  * Fields our middleware attaches to every Express request.
@@ -19,6 +20,8 @@ declare module "express-serve-static-core" {
     log: Logger;
     /** Output of the validate() middleware. */
     validated?: { body: unknown; query: unknown; params: unknown };
+    /** Identity forwarded by the API Gateway (x-user-id / x-user-role). Absent for anonymous calls. */
+    user?: AuthenticatedUser;
   }
 }
 

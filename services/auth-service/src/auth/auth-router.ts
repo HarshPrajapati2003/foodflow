@@ -1,5 +1,5 @@
 import { type CookieOptions, type Response, Router } from "express";
-import { UnauthorizedError, validate } from "@foodflow/common";
+import { requireUser, UnauthorizedError, validate } from "@foodflow/common";
 import type { AuthService, SessionResult } from "./auth-service.js";
 import { type LoginInput, loginSchema, type RegisterInput, registerSchema } from "./schemas.js";
 
@@ -64,6 +64,14 @@ export function authRouter(auth: AuthService, opts: AuthRouterOptions): Router {
   // No body: the only input is the cookie. Rotates it on every call.
   router.post("/refresh", async (req, res) => {
     sendSession(res, await auth.refresh(readRefreshCookie(req.cookies)));
+  });
+
+  // The first route that needs an identity. No token parsing here: the gateway
+  // did that and forwarded x-user-id (read by userContext() in app.ts).
+  router.get("/me", requireUser(), async (req, res) => {
+    const user = await auth.me(req.user!.id);
+    res.set("Cache-Control", "no-store");
+    res.json({ data: { user } });
   });
 
   // Idempotent: logging out twice is fine. Always clears the cookie.

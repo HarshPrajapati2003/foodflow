@@ -82,6 +82,11 @@ JWT, RBAC, rate limiting, header enrichment, WebSocket hub.
 battle-tested TLS and buffering. A Node proxy would be the first thing to fall over in a spike.
 **Why not Kong.** It would hide the logic we want to learn. We may compare with Kong in Phase 12.
 **Consequences.** Two hops before any service. ~1 ms extra. Acceptable.
+**Update (Milestone 3.4).** Implemented as `services/api-gateway`. Nginx now has a single upstream (the gateway);
+the gateway owns the route table (`src/routes.ts`) with a per-route auth mode (`public` / `optional` /
+`required`). The proxy itself is ~80 lines on `node:http` rather than `http-proxy-middleware`: v4 requires Node ≥
+22.15 and v3 sits on the unmaintained `http-proxy` 1.x. Swap to a library later if WebSocket proxying (8.6) makes
+the hand-rolled version grow.
 
 ## ADR-010: JWT with RS256, short access tokens, rotating refresh tokens in HTTP-only cookies
 
@@ -90,6 +95,21 @@ battle-tested TLS and buffering. A Node proxy would be the first thing to fall o
 **Consequences.** Auth Service downtime does not break existing sessions. Revocation needs a Redis denylist of
 `jti` for the access-token lifetime (15 min). Refresh tokens are opaque, stored hashed, rotated on use, with reuse
 detection.
+
+## ADR-018: Identity propagation by trusted headers, not per-service JWT verification
+
+**Context.** Once the gateway has verified an access token, services need to know who is calling.
+**Options.** (a) Forward the JWT and have every service verify it again (zero trust inside the network).
+(b) Gateway verifies once and forwards `x-user-id` / `x-user-role`; services trust those headers.
+(c) Gateway signs its own short-lived internal token.
+**Decision.** (b). The gateway strips any client-sent `x-user-*` and `Authorization` headers, verifies, then
+stamps the headers from the verified claims. Services read them via `userContext()` in `@foodflow/common`.
+**Why.** One verifier to get right and to rotate keys in; no crypto per hop; services stay simple. (a) is safer
+but repeats JWKS caching and error mapping in 10 services; (c) is (a) with extra steps.
+**Precondition.** Services must be unreachable except through the gateway (compose `expose:` only, never
+`ports:`). This is a stated invariant; violating it makes the headers forgeable.
+**Consequences.** Fine for one private network. If a second ingress, a service mesh, or a third-party caller ever
+appears, revisit: move to (c) or mTLS. RBAC (3.5) builds on `req.user.role` from these headers.
 
 ## ADR-011: Transactional Outbox + idempotent consumers for at-least-once delivery
 

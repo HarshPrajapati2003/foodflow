@@ -32,6 +32,19 @@ export class AuthService {
     private readonly opts: AuthServiceOptions,
   ) {}
 
+  /**
+   * "Who am I?" for an already-authenticated caller. The gateway verified the
+   * token and forwarded `sub` as x-user-id; we only look the row up. A valid
+   * token for a deleted account is still a dead session, hence 401 not 404.
+   */
+  async me(userId: string): Promise<PublicUser> {
+    const user = await this.users.findById(userId);
+    if (!user) {
+      throw new UnauthorizedError("Account no longer exists");
+    }
+    return toPublicUser(user);
+  }
+
   async register(input: RegisterInput): Promise<PublicUser> {
     const passwordHash = await hashPassword(input.password);
     const user = await this.users.create({ email: input.email, passwordHash, role: input.role });

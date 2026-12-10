@@ -81,6 +81,43 @@ importers:
         specifier: 7.0.2
         version: 7.0.2
 
+  services/api-gateway:
+    dependencies:
+      '@foodflow/common':
+        specifier: workspace:*
+        version: link:../../packages/common
+      '@foodflow/config':
+        specifier: workspace:*
+        version: link:../../packages/config
+      '@foodflow/logger':
+        specifier: workspace:*
+        version: link:../../packages/logger
+      express:
+        specifier: 5.3.0
+        version: 5.3.0
+      jose:
+        specifier: 6.3.0
+        version: 6.3.0
+    devDependencies:
+      '@types/express':
+        specifier: 5.0.6
+        version: 5.0.6
+      '@types/express-serve-static-core':
+        specifier: 5.1.3
+        version: 5.1.3
+      '@types/node':
+        specifier: 26.6.11
+        version: 26.6.11
+      '@types/supertest':
+        specifier: 7.2.1
+        version: 7.2.1
+      supertest:
+        specifier: 7.3.2
+        version: 7.3.2
+      typescript:
+        specifier: 7.0.2
+        version: 7.0.2
+
   services/auth-service:
     dependencies:
       '@foodflow/common':

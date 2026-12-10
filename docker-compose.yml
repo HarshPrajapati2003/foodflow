@@ -156,6 +156,39 @@ services:
         condition: service_healthy
     networks: [foodflow]
 
+  # ---------------------------------------------------------------- API Gateway
+  # Verifies access tokens (public keys from auth-service's JWKS), stamps
+  # x-user-id / x-user-role, and proxies to the service that owns the path.
+  # Holds no secrets and no database: everything it needs is public material.
+  api-gateway:
+    build:
+      context: .
+      dockerfile: services/api-gateway/Dockerfile
+    image: foodflow/api-gateway:dev
+    container_name: foodflow-api-gateway
+    environment:
+      NODE_ENV: production
+      SERVICE_NAME: api-gateway
+      PORT: 4000
+      LOG_LEVEL: info
+      JWKS_URL: http://auth-service:4001/.well-known/jwks.json
+      JWT_ISSUER: foodflow-auth
+      JWT_AUDIENCE: foodflow-api
+      AUTH_SERVICE_URL: http://auth-service:4001
+      RESTAURANT_SERVICE_URL: http://restaurant-service:4003
+      # Below nginx's proxy_read_timeout (30s) so the gateway, not nginx, reports upstream timeouts.
+      UPSTREAM_TIMEOUT_MS: 25000
+    expose:
+      - "4000"
+    depends_on:
+      # Not strictly required (Node resolves upstream names per connection, unlike
+      # nginx), but readiness needs the JWKS and a clean boot order is easier to read.
+      auth-service:
+        condition: service_healthy
+      restaurant-service:
+        condition: service_healthy
+    networks: [foodflow]
+
   # ---------------------------------------------------------------- Nginx (edge reverse proxy)
   # The single public entry point. Everything the outside world sends goes through here.
   nginx:
@@ -166,10 +199,8 @@ services:
     ports:
       - "${NGINX_PORT:-8000}:80"
     depends_on:
-      # nginx resolves upstream names at startup; every upstream must exist first
-      restaurant-service:
-        condition: service_healthy
-      auth-service:
+      # nginx resolves upstream names at startup; its only upstream is now the gateway
+      api-gateway:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1/nginx/health"]

@@ -7,6 +7,7 @@ import {
   notFoundHandler,
   requestContext,
   requestLogger,
+  userContext,
   type HealthCheck,
 } from "@foodflow/common";
 import { authRouter } from "./auth/auth-router.js";
@@ -36,6 +37,9 @@ export function createApp(deps: AppDeps): Express {
 
   app.use(requestContext(deps.logger));
   app.use(requestLogger());
+  // Identity forwarded by the API Gateway. Safe only because this service is
+  // never reachable except through the gateway (see userContext docs).
+  app.use(userContext());
 
   app.use(
     healthRouter({

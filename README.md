@@ -65,7 +65,7 @@ Supertest · k6 · React · Vite · TanStack Query · Tailwind · GitHub Actions
 
 See the ADRs for *why* each one.
 
-## Running locally (Phase 2 state)
+## Running locally (Phase 3 state)
 
 ```powershell
 Copy-Item .env.example .env        # once; dev placeholders only
@@ -76,10 +76,14 @@ pnpm infra:up                      # docker compose up -d --build
 
 | What | Where |
 |---|---|
-| Public entry point (nginx) | http://localhost:8000 (try `/restaurants`, `/auth`, `/.well-known/jwks.json`, `/nginx/health`) |
+| Public entry point (nginx → api-gateway) | http://localhost:8000 (try `/restaurants`, `/auth/register`, `/auth/login`, `/auth/me` with a Bearer token, `/.well-known/jwks.json`, `/nginx/health`) |
 | Kafka UI | http://localhost:8080 |
 | PostgreSQL / Redis / Kafka from the host | localhost:5433 / localhost:6379 / localhost:29092 |
-| Services | **not** published to the host; reachable only through nginx |
+| Services | **not** published to the host; reachable only through nginx → api-gateway |
+
+Request path: `nginx :8000` → `api-gateway :4000` (verifies the JWT against auth-service's JWKS, stamps
+`x-user-id` / `x-user-role`, routes by path prefix) → `auth-service :4001` or `restaurant-service :4003`.
+The route table lives in [services/api-gateway/src/routes.ts](services/api-gateway/src/routes.ts).
 
 `pnpm test` runs every package and service test. `pnpm infra:down` stops containers and keeps data;
 `docker compose down -v` wipes the volumes and re-runs the database init script.

@@ -5,3 +5,10 @@ export { requestContext, requestLogger, REQUEST_ID_HEADER } from "./http/request
 export { validate, type ValidationSchemas } from "./http/validate.js";
 export { errorHandler, notFoundHandler } from "./http/error-handler.js";
 export { healthRouter, type HealthCheck, type HealthOptions } from "./http/health.js";
+export {
+  userContext,
+  requireUser,
+  USER_ID_HEADER,
+  USER_ROLE_HEADER,
+  type AuthenticatedUser,
+} from "./http/user-context.js";
