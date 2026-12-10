@@ -51,14 +51,14 @@ export function createApp(deps: AppDeps): Express {
 
   // Route table lookup, then the auth policy that route declares.
   app.use((req, res, next) => {
-    const route = matchRoute(deps.routes, req.path);
+    const route = matchRoute(deps.routes, req.method, req.path);
     if (!route) {
       next();
       return;
     }
     res.locals.route = route;
     req.log = req.log.child({ upstream: route.target, authMode: route.auth });
-    authenticate(deps.verifier, route.auth)(req, res, next);
+    authenticate(deps.verifier, { mode: route.auth, ...(route.roles ? { roles: route.roles } : {}) })(req, res, next);
   });
 
   app.use(proxy({ agent: deps.agent, timeoutMs: deps.upstreamTimeoutMs }));

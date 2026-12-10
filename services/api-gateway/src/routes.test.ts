@@ -5,20 +5,27 @@ const routes = buildRoutes({ AUTH_SERVICE_URL: "http://auth:4001", RESTAURANT_SE
 
 describe("matchRoute", () => {
   it("picks the longest matching prefix", () => {
-    expect(matchRoute(routes, "/auth/me")?.auth).toBe("required");
-    expect(matchRoute(routes, "/auth/login")?.auth).toBe("public");
-    expect(matchRoute(routes, "/auth")?.auth).toBe("public");
+    expect(matchRoute(routes, "GET", "/auth/me")?.auth).toBe("required");
+    expect(matchRoute(routes, "POST", "/auth/login")?.auth).toBe("public");
+    expect(matchRoute(routes, "GET", "/auth")?.auth).toBe("public");
+    expect(matchRoute(routes, "GET", "/auth/admin/users")?.roles).toEqual(["ADMIN"]);
   });
 
   it("matches on segment boundaries only", () => {
-    expect(matchRoute(routes, "/auth/mesh")?.auth).toBe("public"); // not "/auth/me"
-    expect(matchRoute(routes, "/authors")).toBeUndefined();
-    expect(matchRoute(routes, "/restaurants/42/menu")?.target).toBe("http://rest:4003");
+    expect(matchRoute(routes, "GET", "/auth/mesh")?.auth).toBe("public"); // not "/auth/me"
+    expect(matchRoute(routes, "GET", "/authors")).toBeUndefined();
+    expect(matchRoute(routes, "GET", "/restaurants/42/menu")?.target).toBe("http://rest:4003");
+  });
+
+  it("prefers a method-specific rule over a generic one at the same prefix", () => {
+    expect(matchRoute(routes, "GET", "/restaurants")?.auth).toBe("optional");
+    expect(matchRoute(routes, "POST", "/restaurants")?.roles).toEqual(["RESTAURANT_OWNER", "ADMIN"]);
+    expect(matchRoute(routes, "DELETE", "/restaurants/7")?.auth).toBe("required");
   });
 
   it("returns undefined for anything not in the table", () => {
-    expect(matchRoute(routes, "/")).toBeUndefined();
-    expect(matchRoute(routes, "/health/live")).toBeUndefined();
-    expect(matchRoute(routes, "/orders")).toBeUndefined();
+    expect(matchRoute(routes, "GET", "/")).toBeUndefined();
+    expect(matchRoute(routes, "GET", "/health/live")).toBeUndefined();
+    expect(matchRoute(routes, "POST", "/orders")).toBeUndefined();
   });
 });

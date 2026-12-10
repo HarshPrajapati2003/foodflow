@@ -7,6 +7,7 @@ import {
 import {
   AppError,
   type AuthenticatedUser,
+  isRole,
   ServiceUnavailableError,
 } from "@foodflow/common";
 
@@ -85,8 +86,10 @@ export class TokenVerifier {
     if (typeof payload.sub !== "string" || payload.sub.length === 0) {
       throw invalidToken("Token has no subject");
     }
-    if (typeof payload["role"] !== "string" || payload["role"].length === 0) {
-      throw invalidToken("Token has no role");
+    // A genuine signature with a role we do not know is still unusable: the
+    // services would have to guess what "SUPERUSER" means. Refuse at the edge.
+    if (!isRole(payload["role"])) {
+      throw invalidToken("Token has no usable role");
     }
     return { id: payload.sub, role: payload["role"] };
   }

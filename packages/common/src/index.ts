@@ -8,7 +8,11 @@ export { healthRouter, type HealthCheck, type HealthOptions } from "./http/healt
 export {
   userContext,
   requireUser,
+  requireRole,
+  isRole,
+  ROLES,
   USER_ID_HEADER,
   USER_ROLE_HEADER,
   type AuthenticatedUser,
+  type Role,
 } from "./http/user-context.js";

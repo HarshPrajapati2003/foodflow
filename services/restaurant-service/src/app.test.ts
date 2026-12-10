@@ -44,4 +44,22 @@ describe("restaurant-service app", () => {
     const res = await request(createApp({ logger })).post("/restaurants").send(big);
     expect(res.status).toBe(413);
   });
+
+  it("POST /restaurants is 401 anonymous, 403 for a customer, 201 for an owner", async () => {
+    const app = createApp({ logger });
+    expect((await request(app).post("/restaurants")).status).toBe(401);
+
+    const customer = await request(app).post("/restaurants").set("x-user-id", "c1").set("x-user-role", "CUSTOMER");
+    expect(customer.status).toBe(403);
+    expect(customer.body.error.code).toBe("FORBIDDEN");
+
+    const owner = await request(app).post("/restaurants").set("x-user-id", "o1").set("x-user-role", "RESTAURANT_OWNER");
+    expect(owner.status).toBe(201);
+    expect(owner.body.data.ownerId).toBe("o1");
+  });
+
+  it("GET /restaurants reports the viewer when identity headers are present", async () => {
+    const res = await request(createApp({ logger })).get("/restaurants").set("x-user-id", "c1").set("x-user-role", "CUSTOMER");
+    expect(res.body.meta.viewer).toEqual({ id: "c1", role: "CUSTOMER" });
+  });
 });

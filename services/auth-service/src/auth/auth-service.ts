@@ -45,6 +45,12 @@ export class AuthService {
     return toPublicUser(user);
   }
 
+  /** Admin only (enforced by the gateway AND the router). Hashes never leave the repository layer. */
+  async listUsers(limit = 50): Promise<PublicUser[]> {
+    const users = await this.users.list(limit);
+    return users.map(toPublicUser);
+  }
+
   async register(input: RegisterInput): Promise<PublicUser> {
     const passwordHash = await hashPassword(input.password);
     const user = await this.users.create({ email: input.email, passwordHash, role: input.role });

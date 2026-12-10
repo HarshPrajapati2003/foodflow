@@ -111,6 +111,20 @@ but repeats JWKS caching and error mapping in 10 services; (c) is (a) with extra
 **Consequences.** Fine for one private network. If a second ingress, a service mesh, or a third-party caller ever
 appears, revisit: move to (c) or mTLS. RBAC (3.5) builds on `req.user.role` from these headers.
 
+## ADR-019: Coarse RBAC at the gateway, repeated in services; ownership only in services
+
+**Context.** Who may call what, once the gateway knows who is calling (ADR-018).
+**Options.** (a) Roles checked only at the gateway. (b) Only in services. (c) Both, with ownership rules only
+in services. (d) A policy engine (OPA/OpenFGA) called per request.
+**Decision.** (c). The gateway route table declares `methods` and `roles` per prefix and answers 403 before any
+upstream is touched. Services re-check with `requireRole()`; ownership checks live next to the data. Roles are a
+flat list (`ROLES` in `@foodflow/common`), no hierarchy, mirrored by the Prisma enum.
+**Why.** (a) alone makes every service's correctness depend on a config file it cannot see. (b) alone lets junk
+reach the network and scatters the policy across ten repos. (d) is the right answer at Zanzibar scale and the
+wrong one for learning what it replaces.
+**Consequences.** Role changes take effect on the next token (≤ 15 min). Actions that cannot tolerate that must
+re-read the role or use a `jti` denylist (ADR-010). Revisit (d) if ownership rules start to repeat across services.
+
 ## ADR-011: Transactional Outbox + idempotent consumers for at-least-once delivery
 
 **Context.** The dual-write problem: writing to PostgreSQL and publishing to Kafka cannot be made atomic directly.

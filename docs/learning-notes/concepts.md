@@ -439,4 +439,46 @@ kept verification working; liveness stayed 200 so Docker did not restart it. Tra
 honest about "I could not verify a token signed with a *new* key", but a load balancer that polls readiness would
 drain a gateway that is 95% functional. Revisited in 8.3 (health checks and upstream removal).
 
+### Authentication vs authorisation (Milestone 3.5)
+3.4 answered "who are you?" (authentication). 3.5 answers "may you do this?" (authorisation). They are different
+questions with different failure codes: 401 means "I do not know who you are, go authenticate"; 403 means "I know
+exactly who you are and the answer is no". Retrying a 403 with the same credentials can never succeed, so clients
+should not. A 403 carries no `WWW-Authenticate` header: it is not an authentication problem.
+
+### RBAC, and what it is not
+Role-based access control is the coarse question "may this KIND of user call this endpoint at all?". Our roles
+are one flat list in `@foodflow/common` (`ROLES`): CUSTOMER, RESTAURANT_OWNER, DELIVERY_PARTNER, ADMIN. No
+hierarchy: ADMIN is listed explicitly where it is allowed, because "admin can do everything an owner can" breaks
+the first time an admin must *not* be able to do something (accept an order on a restaurant's behalf). What RBAC
+cannot express is ownership: "may THIS owner edit THAT restaurant?" needs the row, so it lives in the service next
+to the data (Phase 4). Alternatives for later: ABAC (attributes such as time, region, plan) and ReBAC (relationship
+graphs, Google Zanzibar / OpenFGA) when roles stop being enough.
+
+### Enforce at the gateway AND in the service
+The gateway's route table carries `roles` (and `methods`, so `GET /restaurants` is open while `POST` needs an
+owner); a wrong role is a 403 before any upstream is touched. The service re-checks with `requireRole()` from
+`@foodflow/common`. Why twice? The gateway check keeps junk off the network and is the one place to read the whole
+policy. The service check keeps the service correct if the route table is ever misconfigured, or if a second
+ingress appears. Verified: a customer's `POST /restaurants` was refused at the gateway (log line "role denied at
+gateway" with userId, role, required), and the same headers sent straight to the service in tests were refused
+there too.
+
+### The role claim is a snapshot
+The role travels inside the access token, so a role change in the database is invisible until the token is
+reissued. Verified: after `UPDATE users SET role='ADMIN'`, the user's existing token still got 403 on
+`/auth/admin/users`; a fresh login got 200. That is the cost of stateless verification, and the reason the
+access token lives 15 minutes: a demotion takes at most 15 minutes to bite. If that is too long for some action
+(an admin being fired), the service must re-read the role from the database for that action, or the token must
+be denylisted by `jti` in Redis (ADR-010).
+
+### Unknown roles are rejected, not guessed
+The gateway accepts only roles in `ROLES`: a genuinely signed token with `role: "SUPERUSER"` is 401
+INVALID_TOKEN. Services do the same with the header (`userContext()` logs a warning and treats the caller as
+anonymous). A role nobody understands must never be interpreted as "probably fine".
+
+### The first admin is created out of band
+Self-registration can never yield ADMIN (`selfServiceRoles` in the schema). The first admin is promoted by SQL or
+a seed script run by an operator, never through the public API. The admin list endpoint is hard-capped at 100
+rows so it can never become `SELECT * FROM users` on a production table.
+
 *(entries continue as we build)*

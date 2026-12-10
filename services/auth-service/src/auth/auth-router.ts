@@ -1,5 +1,5 @@
 import { type CookieOptions, type Response, Router } from "express";
-import { requireUser, UnauthorizedError, validate } from "@foodflow/common";
+import { requireRole, requireUser, UnauthorizedError, validate } from "@foodflow/common";
 import type { AuthService, SessionResult } from "./auth-service.js";
 import { type LoginInput, loginSchema, type RegisterInput, registerSchema } from "./schemas.js";
 
@@ -72,6 +72,14 @@ export function authRouter(auth: AuthService, opts: AuthRouterOptions): Router {
     const user = await auth.me(req.user!.id);
     res.set("Cache-Control", "no-store");
     res.json({ data: { user } });
+  });
+
+  // Admin-only. The gateway's route table already says roles: ["ADMIN"] for
+  // /auth/admin; this check is the service's own guarantee (defence in depth).
+  router.get("/admin/users", requireRole("ADMIN"), async (_req, res) => {
+    const users = await auth.listUsers();
+    res.set("Cache-Control", "no-store");
+    res.json({ data: { users } });
   });
 
   // Idempotent: logging out twice is fine. Always clears the cookie.

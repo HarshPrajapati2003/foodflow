@@ -218,3 +218,19 @@ describe("GET /auth/me", () => {
     expect(res.status).toBe(401);
   });
 });
+
+describe("GET /auth/admin/users", () => {
+  it("is 403 for a non-admin even though the identity is genuine", async () => {
+    const res = await request(app).get("/auth/admin/users").set("x-user-id", "x").set("x-user-role", "RESTAURANT_OWNER");
+    expect(res.status).toBe(403);
+    expect(res.body.error.code).toBe("FORBIDDEN");
+  });
+
+  it("lists users without hashes for an admin", async () => {
+    await request(app).post("/auth/register").send(goodBody);
+    const res = await request(app).get("/auth/admin/users").set("x-user-id", "x").set("x-user-role", "ADMIN");
+    expect(res.status).toBe(200);
+    expect(res.body.data.users).toHaveLength(1);
+    expect(res.body.data.users[0]).not.toHaveProperty("passwordHash");
+  });
+});

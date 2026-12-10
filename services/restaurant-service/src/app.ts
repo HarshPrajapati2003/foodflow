@@ -6,6 +6,8 @@ import {
   notFoundHandler,
   requestContext,
   requestLogger,
+  requireRole,
+  userContext,
   type HealthCheck,
 } from "@foodflow/common";
 
@@ -37,6 +39,7 @@ export function createApp(deps: AppDeps): Express {
   // 1. Correlation id + per-request logger. First, so everything after can log.
   app.use(requestContext(deps.logger));
   app.use(requestLogger());
+  app.use(userContext()); // identity stamped by the gateway, if any
 
   // 2. Health probes. Before body parsing: probes have no body and must be cheap.
   app.use(
@@ -62,8 +65,24 @@ export function createApp(deps: AppDeps): Express {
 
 function restaurantsRouter(): Router {
   const router = Router();
-  router.get("/", (_req, res) => {
-    res.json({ data: [], meta: { note: "Restaurant Service skeleton. Real data arrives in Phase 4." } });
+  router.get("/", (req, res) => {
+    res.json({
+      data: [],
+      meta: {
+        note: "Restaurant Service skeleton. Real data arrives in Phase 4.",
+        // Optional auth at the gateway: anonymous browsing works, a logged-in caller is known.
+        viewer: req.user ? { id: req.user.id, role: req.user.role } : "anonymous",
+      },
+    });
+  });
+
+  // The gateway already refused non-owners. Checking again here is cheap and
+  // keeps this service correct even if the gateway's route table is wrong.
+  // Ownership ("may THIS owner edit THAT restaurant?") arrives with real data in Phase 4.
+  router.post("/", requireRole("RESTAURANT_OWNER", "ADMIN"), (req, res) => {
+    res.status(201).json({
+      data: { ownerId: req.user?.id, note: "Placeholder until Phase 4: nothing is stored yet." },
+    });
   });
   return router;
 }

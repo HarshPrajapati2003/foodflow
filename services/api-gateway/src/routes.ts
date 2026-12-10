@@ -1,3 +1,4 @@
+import type { Role } from "@foodflow/common";
 import type { AuthMode } from "./auth/authenticate.js";
 import type { Env } from "./config.js";
 
@@ -7,29 +8,77 @@ export interface Route {
   /** Upstream origin, e.g. http://auth-service:4001. The full original path is forwarded. */
   target: string;
   auth: AuthMode;
+  /** Restrict to these HTTP methods. Omitted = any method. A method-specific rule beats a generic one at the same prefix. */
+  methods?: readonly string[];
+  /** Only these roles may pass. Implies auth: "required". Omitted = any authenticated role (or anonymous, per auth). */
+  roles?: readonly Role[];
 }
 
 /**
  * The route table IS the public API surface. Everything not listed here is a
  * 404 at the gateway; the services behind it are unreachable by any other path.
  *
- * Order does not matter: the longest prefix wins, so "/auth/me" (required)
- * beats "/auth" (public).
+ * Matching: longest prefix wins; at equal prefix, a rule that names methods
+ * beats one that does not. Order in this list does not matter.
+ *
+ * RBAC here is COARSE: "may this kind of user call this endpoint at all?".
+ * Ownership ("is this your restaurant?") is a business rule and stays in the
+ * service. Services also re-check roles (requireRole): defence in depth, and
+ * the service stays correct if someone ever misconfigures this table.
  */
-export function buildRoutes(env: Pick<Env, "AUTH_SERVICE_URL" | "RESTAURANT_SERVICE_URL">): Route[] {
+export function buildRoutes(
+  env: Pick<Env, "AUTH_SERVICE_URL" | "RESTAURANT_SERVICE_URL">,
+): Route[] {
   return [
     { prefix: "/auth/me", target: env.AUTH_SERVICE_URL, auth: "required" },
+    {
+      prefix: "/auth/admin",
+      target: env.AUTH_SERVICE_URL,
+      auth: "required",
+      roles: ["ADMIN"],
+    },
     { prefix: "/auth", target: env.AUTH_SERVICE_URL, auth: "public" },
-    { prefix: "/.well-known/jwks.json", target: env.AUTH_SERVICE_URL, auth: "public" },
-    { prefix: "/restaurants", target: env.RESTAURANT_SERVICE_URL, auth: "optional" },
+    {
+      prefix: "/.well-known/jwks.json",
+      target: env.AUTH_SERVICE_URL,
+      auth: "public",
+    },
+    // Reads are open to everyone; writes need an owner (or an admin).
+    {
+      prefix: "/restaurants",
+      target: env.RESTAURANT_SERVICE_URL,
+      methods: ["POST", "PUT", "PATCH", "DELETE"],
+      auth: "required",
+      roles: ["RESTAURANT_OWNER", "ADMIN"],
+    },
+    {
+      prefix: "/restaurants",
+      target: env.RESTAURANT_SERVICE_URL,
+      auth: "optional",
+    },
   ];
 }
 
-export function matchRoute(routes: readonly Route[], path: string): Route | undefined {
+export function matchRoute(
+  routes: readonly Route[],
+  method: string,
+  path: string,
+): Route | undefined {
   let best: Route | undefined;
   for (const route of routes) {
-    const hit = path === route.prefix || path.startsWith(`${route.prefix}/`);
-    if (hit && (best === undefined || route.prefix.length > best.prefix.length)) {
+    const pathHit =
+      path === route.prefix || path.startsWith(`${route.prefix}/`);
+    const methodHit =
+      route.methods === undefined || route.methods.includes(method);
+    if (!pathHit || !methodHit) continue;
+
+    if (
+      best === undefined ||
+      route.prefix.length > best.prefix.length ||
+      (route.prefix.length === best.prefix.length &&
+        route.methods !== undefined &&
+        best.methods === undefined)
+    ) {
       best = route;
     }
   }

@@ -50,4 +50,9 @@ export class UserRepository {
   findById(id: string): Promise<User | null> {
     return this.db.user.findUnique({ where: { id } });
   }
+
+  /** Newest first, hard-capped: an admin list must never become "SELECT * FROM users". */
+  list(limit: number): Promise<User[]> {
+    return this.db.user.findMany({ orderBy: { createdAt: "desc" }, take: Math.min(limit, 100) });
+  }
 }

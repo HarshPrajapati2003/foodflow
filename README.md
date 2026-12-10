@@ -83,7 +83,10 @@ pnpm infra:up                      # docker compose up -d --build
 
 Request path: `nginx :8000` → `api-gateway :4000` (verifies the JWT against auth-service's JWKS, stamps
 `x-user-id` / `x-user-role`, routes by path prefix) → `auth-service :4001` or `restaurant-service :4003`.
-The route table lives in [services/api-gateway/src/routes.ts](services/api-gateway/src/routes.ts).
+The route table lives in [services/api-gateway/src/routes.ts](services/api-gateway/src/routes.ts): each prefix
+declares an auth mode (`public` / `optional` / `required`) and, for writes and admin paths, the allowed roles.
+Services re-check roles themselves (`requireRole` in `@foodflow/common`). The first ADMIN is promoted by SQL,
+never through the API.
 
 `pnpm test` runs every package and service test. `pnpm infra:down` stops containers and keeps data;
 `docker compose down -v` wipes the volumes and re-runs the database init script.

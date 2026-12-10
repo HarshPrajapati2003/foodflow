@@ -47,6 +47,14 @@ beforeAll(async () => {
     { prefix: "/auth", target: upstreamUrl, auth: "public" },
     { prefix: "/restaurants", target: upstreamUrl, auth: "optional" },
     { prefix: "/dead", target: "http://127.0.0.1:1", auth: "public" }, // nothing listens on port 1
+    { prefix: "/admin", target: upstreamUrl, auth: "required", roles: ["ADMIN"] },
+    {
+      prefix: "/restaurants",
+      target: upstreamUrl,
+      methods: ["POST"],
+      auth: "required",
+      roles: ["RESTAURANT_OWNER", "ADMIN"],
+    },
   ];
   app = createApp({
     logger,
@@ -174,5 +182,35 @@ describe("identity headers", () => {
     const bad = await request(app).get("/restaurants").set("Authorization", "Bearer nope");
     expect(bad.status).toBe(401);
     expect(bad.body.error.code).toBe("INVALID_TOKEN");
+  });
+});
+
+describe("role-based access at the gateway", () => {
+  it("403 for a genuine token with the wrong role; upstream never sees the request", async () => {
+    const res = await request(app).get("/admin/users").set("Authorization", `Bearer ${await token({ role: "CUSTOMER" })}`);
+    expect(res.status).toBe(403);
+    expect(res.body.error.code).toBe("FORBIDDEN");
+    expect(res.headers["www-authenticate"]).toBeUndefined(); // 403 is not an authentication problem
+  });
+
+  it("passes an allowed role through with identity headers", async () => {
+    const res = await request(app).get("/admin/users").set("Authorization", `Bearer ${await token({ role: "ADMIN" })}`);
+    expect(res.status).toBe(200);
+    expect(res.body.headers["x-user-role"]).toBe("ADMIN");
+  });
+
+  it("applies the method-specific rule: anonymous GET ok, POST needs an owner", async () => {
+    expect((await request(app).get("/restaurants")).status).toBe(200);
+    expect((await request(app).post("/restaurants")).status).toBe(401);
+    const asCustomer = await request(app).post("/restaurants").set("Authorization", `Bearer ${await token({ role: "CUSTOMER" })}`);
+    expect(asCustomer.status).toBe(403);
+    const asOwner = await request(app).post("/restaurants").set("Authorization", `Bearer ${await token({ role: "RESTAURANT_OWNER" })}`);
+    expect(asOwner.status).toBe(200);
+  });
+
+  it("rejects a genuine token whose role is not one the platform knows", async () => {
+    const res = await request(app).get("/auth/me").set("Authorization", `Bearer ${await token({ role: "SUPERUSER" })}`);
+    expect(res.status).toBe(401);
+    expect(res.body.error.code).toBe("INVALID_TOKEN");
   });
 });
