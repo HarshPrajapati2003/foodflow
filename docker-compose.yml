@@ -178,9 +178,18 @@ services:
       RESTAURANT_SERVICE_URL: http://restaurant-service:4003
       # Below nginx's proxy_read_timeout (30s) so the gateway, not nginx, reports upstream timeouts.
       UPSTREAM_TIMEOUT_MS: 25000
+      # Rate limits live in Redis so every gateway instance shares one count.
+      REDIS_URL: redis://redis:6379
+      RATE_LIMIT_CAPACITY: 60
+      RATE_LIMIT_REFILL_PER_SECOND: 2
+      AUTH_RATE_LIMIT: 10
+      AUTH_RATE_LIMIT_WINDOW_SECONDS: 60
+      RATE_LIMIT_FAIL_OPEN: "true"
     expose:
       - "4000"
     depends_on:
+      redis:
+        condition: service_healthy
       # Not strictly required (Node resolves upstream names per connection, unlike
       # nginx), but readiness needs the JWKS and a clean boot order is easier to read.
       auth-service:

@@ -86,7 +86,8 @@ Request path: `nginx :8000` → `api-gateway :4000` (verifies the JWT against au
 The route table lives in [services/api-gateway/src/routes.ts](services/api-gateway/src/routes.ts): each prefix
 declares an auth mode (`public` / `optional` / `required`) and, for writes and admin paths, the allowed roles.
 Services re-check roles themselves (`requireRole` in `@foodflow/common`). The first ADMIN is promoted by SQL,
-never through the API.
+never through the API. The gateway also rate-limits in Redis: 60-burst / 2 per second token bucket per user or
+IP, and 10 per minute per IP on login and register (429 with `Retry-After`; fail-open if Redis is down).
 
 `pnpm test` runs every package and service test. `pnpm infra:down` stops containers and keeps data;
 `docker compose down -v` wipes the volumes and re-runs the database init script.

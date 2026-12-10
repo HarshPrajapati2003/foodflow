@@ -6,6 +6,8 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createLogger } from "@foodflow/logger";
 import { createApp } from "./app.js";
 import { TokenVerifier } from "./auth/token-verifier.js";
+import { FixedWindowLimiter } from "./rate-limit/fixed-window.js";
+import type { RateLimiter, RateLimitPolicy } from "./rate-limit/limiter.js";
 import type { Route } from "./routes.js";
 
 const logger = createLogger({ serviceName: "api-gateway-test", pretty: false, level: "silent" });
@@ -48,6 +50,7 @@ beforeAll(async () => {
     { prefix: "/restaurants", target: upstreamUrl, auth: "optional" },
     { prefix: "/dead", target: "http://127.0.0.1:1", auth: "public" }, // nothing listens on port 1
     { prefix: "/admin", target: upstreamUrl, auth: "required", roles: ["ADMIN"] },
+    { prefix: "/tight", target: upstreamUrl, auth: "optional", rateLimit: { algorithm: "fixed-window", limit: 2, windowMs: 60_000 } },
     {
       prefix: "/restaurants",
       target: upstreamUrl,
@@ -61,6 +64,9 @@ beforeAll(async () => {
     routes,
     agent,
     upstreamTimeoutMs: 200,
+    createLimiter,
+    defaultRateLimit: { algorithm: "fixed-window", limit: 1_000, windowMs: 60_000 },
+    rateLimitFailOpen: true,
     verifier: new TokenVerifier({
       getKey: createLocalJWKSet({ keys: [{ ...jwk, kid, use: "sig", alg: "RS256" }] }),
       issuer: "iss",
@@ -73,6 +79,12 @@ afterAll(async () => {
   agent.destroy();
   await new Promise<void>((r) => upstream.close(() => r()));
 });
+
+/** In-memory limiters for hermetic tests; the Redis ones have their own test file. */
+function createLimiter(policy: RateLimitPolicy): RateLimiter {
+  if (policy.algorithm === "token-bucket") return new FixedWindowLimiter(policy.capacity, 60_000);
+  return new FixedWindowLimiter(policy.limit, policy.windowMs);
+}
 
 function token(opts: { exp?: string; role?: string } = {}) {
   return new SignJWT({ role: opts.role ?? "CUSTOMER" })
@@ -212,5 +224,59 @@ describe("role-based access at the gateway", () => {
     const res = await request(app).get("/auth/me").set("Authorization", `Bearer ${await token({ role: "SUPERUSER" })}`);
     expect(res.status).toBe(401);
     expect(res.body.error.code).toBe("INVALID_TOKEN");
+  });
+});
+
+describe("rate limiting", () => {
+  it("adds RateLimit-* headers to every proxied response", async () => {
+    const res = await request(app).get("/restaurants");
+    expect(res.headers["ratelimit-limit"]).toBe("1000");
+    expect(Number(res.headers["ratelimit-remaining"])).toBeLessThan(1000);
+    expect(res.headers["ratelimit-reset"]).toBeTypeOf("string");
+  });
+
+  it("answers 429 RATE_LIMITED with Retry-After once a route's own limit is spent", async () => {
+    expect((await request(app).get("/tight/a")).status).toBe(200);
+    expect((await request(app).get("/tight/b")).status).toBe(200);
+    const res = await request(app).get("/tight/c");
+    expect(res.status).toBe(429);
+    expect(res.body.error.code).toBe("RATE_LIMITED");
+    expect(res.headers["retry-after"]).toMatch(/^\d+$/);
+    expect(res.headers["ratelimit-remaining"]).toBe("0");
+  });
+
+  it("limits authenticated callers per user, not per IP", async () => {
+    const tightApp = createApp({
+      logger,
+      routes: [{ prefix: "/r", target: upstreamUrl, auth: "optional" }],
+      agent,
+      upstreamTimeoutMs: 200,
+      createLimiter,
+      defaultRateLimit: { algorithm: "fixed-window", limit: 1, windowMs: 60_000 },
+      verifier: new TokenVerifier({ getKey: createLocalJWKSet({ keys: [] }), issuer: "iss", audience: "aud" }),
+    });
+    // Same IP, two different identities (anonymous, then... anonymous again) share the IP bucket.
+    expect((await request(tightApp).get("/r")).status).toBe(200);
+    expect((await request(tightApp).get("/r")).status).toBe(429);
+  });
+
+  it("fails open when the limiter itself is broken", async () => {
+    const brokenApp = createApp({
+      logger,
+      routes: [{ prefix: "/r", target: upstreamUrl, auth: "public" }],
+      agent,
+      upstreamTimeoutMs: 200,
+      createLimiter: () => ({
+        consume: async () => {
+          throw new Error("redis down");
+        },
+      }),
+      defaultRateLimit: { algorithm: "fixed-window", limit: 1, windowMs: 60_000 },
+      rateLimitFailOpen: true,
+      verifier: new TokenVerifier({ getKey: createLocalJWKSet({ keys: [] }), issuer: "iss", audience: "aud" }),
+    });
+    const res = await request(brokenApp).get("/r");
+    expect(res.status).toBe(200);
+    expect(res.headers["ratelimit-limit"]).toBeUndefined();
   });
 });

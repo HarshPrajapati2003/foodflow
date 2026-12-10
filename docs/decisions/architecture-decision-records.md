@@ -125,6 +125,21 @@ wrong one for learning what it replaces.
 **Consequences.** Role changes take effect on the next token (≤ 15 min). Actions that cannot tolerate that must
 re-read the role or use a `jti` denylist (ADR-010). Revisit (d) if ownership rules start to repeat across services.
 
+## ADR-020: Rate limiting at the gateway in Redis: token bucket by default, sliding window for credentials, fail open
+
+**Context.** Brute force on login, runaway clients, and fairness across callers; several gateway instances later.
+**Options.** In-memory fixed window; Redis sliding-window log; Redis token bucket; nginx `limit_req`; a managed
+edge (Cloudflare) later.
+**Decision.** Redis-backed, at the gateway, after authentication. Token bucket (burst 60, 2/s) per user id or IP
+as the default; sliding-window log (10 per 60 s per IP) on `/auth/login` and `/auth/register`. Check-and-update
+runs in Lua for atomicity. Redis unreachable → fail open, logged, readiness degraded (`RATE_LIMIT_FAIL_OPEN`).
+**Why.** In-memory limits break with the second instance and have the boundary burst. nginx `limit_req` only
+knows IPs, not users. The token bucket expresses "bursts fine, sustained not" which windows cannot; the sliding
+log is exact where exactness matters and cheap because those limits are small.
+**Consequences.** One Redis round trip per request (~0.3 ms on the private network). Per-IP limits mis-treat shared
+NATs; Phase 7/9 may add per-route cost weights and backend-aware load shedding. Keys carry TTLs; `noeviction`
+stays.
+
 ## ADR-011: Transactional Outbox + idempotent consumers for at-least-once delivery
 
 **Context.** The dual-write problem: writing to PostgreSQL and publishing to Kafka cannot be made atomic directly.

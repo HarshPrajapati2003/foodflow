@@ -17,6 +17,16 @@ export const envSchema = baseEnvSchema.extend({
 
   /** How long to wait for an upstream before answering 504. Must be below nginx's proxy_read_timeout. */
   UPSTREAM_TIMEOUT_MS: z.coerce.number().int().min(100).max(120_000).default(30_000),
+
+  REDIS_URL: z.string().startsWith("redis://"),
+  /** Default policy (token bucket) per caller: burst up to CAPACITY, sustained REFILL per second. */
+  RATE_LIMIT_CAPACITY: z.coerce.number().int().min(1).default(60),
+  RATE_LIMIT_REFILL_PER_SECOND: z.coerce.number().positive().default(2),
+  /** Credential endpoints (login/register): exact sliding window per IP. */
+  AUTH_RATE_LIMIT: z.coerce.number().int().min(1).default(10),
+  AUTH_RATE_LIMIT_WINDOW_SECONDS: z.coerce.number().int().min(1).default(60),
+  /** Redis unreachable: allow requests (availability) or refuse them (strictness). */
+  RATE_LIMIT_FAIL_OPEN: z.stringbool().default(true),
 });
 
 export type Env = z.infer<typeof envSchema>;

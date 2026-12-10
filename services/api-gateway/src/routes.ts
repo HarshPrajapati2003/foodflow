@@ -1,6 +1,7 @@
 import type { Role } from "@foodflow/common";
 import type { AuthMode } from "./auth/authenticate.js";
 import type { Env } from "./config.js";
+import type { RateLimitPolicy } from "./rate-limit/limiter.js";
 
 export interface Route {
   /** Path prefix, matched on segment boundaries: "/auth" matches "/auth" and "/auth/x", not "/authors". */
@@ -12,6 +13,8 @@ export interface Route {
   methods?: readonly string[];
   /** Only these roles may pass. Implies auth: "required". Omitted = any authenticated role (or anonymous, per auth). */
   roles?: readonly Role[];
+  /** Route-specific limit, keyed per route. Omitted = the gateway-wide default policy, keyed globally per caller. */
+  rateLimit?: RateLimitPolicy;
 }
 
 /**
@@ -27,9 +30,22 @@ export interface Route {
  * the service stays correct if someone ever misconfigures this table.
  */
 export function buildRoutes(
-  env: Pick<Env, "AUTH_SERVICE_URL" | "RESTAURANT_SERVICE_URL">,
+  env: Pick<
+    Env,
+    "AUTH_SERVICE_URL" | "RESTAURANT_SERVICE_URL" | "AUTH_RATE_LIMIT" | "AUTH_RATE_LIMIT_WINDOW_SECONDS"
+  >,
 ): Route[] {
+  // Credential endpoints get a small, exact, per-IP window: this is the
+  // brute-force and enumeration surface. A sliding window has no boundary
+  // burst, and a strict count is what "10 attempts per minute" should mean.
+  const credentialLimit: RateLimitPolicy = {
+    algorithm: "sliding-window",
+    limit: env.AUTH_RATE_LIMIT,
+    windowMs: env.AUTH_RATE_LIMIT_WINDOW_SECONDS * 1_000,
+  };
   return [
+    { prefix: "/auth/login", target: env.AUTH_SERVICE_URL, auth: "public", rateLimit: credentialLimit },
+    { prefix: "/auth/register", target: env.AUTH_SERVICE_URL, auth: "public", rateLimit: credentialLimit },
     { prefix: "/auth/me", target: env.AUTH_SERVICE_URL, auth: "required" },
     {
       prefix: "/auth/admin",

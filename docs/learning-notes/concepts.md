@@ -481,4 +481,58 @@ Self-registration can never yield ADMIN (`selfServiceRoles` in the schema). The 
 a seed script run by an operator, never through the public API. The admin list endpoint is hard-capped at 100
 rows so it can never become `SELECT * FROM users` on a production table.
 
+### Rate limiting: what it protects (Milestone 3.6)
+Three different things, and the algorithm should match: (1) brute force and enumeration on credential endpoints,
+where the count must be exact and small; (2) fairness and cost control on the general API, where short bursts are
+normal (a page load fires 20 calls) but sustained hammering is not; (3) overload protection for the backends,
+which is really a bulkhead/load-shedding problem (Phase 9). The gateway is where (1) and (2) live: it already
+knows who the caller is, and one place sees all the traffic.
+
+### Fixed window: the one you outgrow
+"100 per minute" as a counter per clock minute. Cheapest possible (one map lookup), but a client can send 100
+at 12:00:59 and 100 at 12:01:00: 200 in one second. The test `has the boundary-burst flaw` proves it with
+numbers. Also per process when in memory: two gateways double the limit, a restart forgets everything. Kept in
+`fixed-window.ts` for tests and as the baseline to compare against.
+
+### Sliding window log: exact, O(limit) memory
+A Redis sorted set per key, one member per request scored by timestamp. "10 per minute" means at most 10 in
+*any* 60 s span. Verified: 3 allowed at :59.0, :59.5, :59.9, the 4th at :01.0 refused, allowed again 60 s after
+the first. Memory grows with the limit, so this is for small strict limits (login, register, password reset),
+never for "10 000 per minute". Used per IP on `/auth/login` and `/auth/register` (10 per 60 s).
+
+### Token bucket: bursts yes, sustained no
+A bucket of `capacity` tokens refilled at `refillPerSecond`; each request takes one. Burst up to the capacity,
+average capped by the refill. O(1) memory per key (two numbers). Refill is *lazy*: no timers, each call computes
+how many tokens accrued since the last one. Verified with 70 concurrent requests from one IP: 61 passed (60 +
+one refilled during the burst), 9 got 429; after 3 s idle, 7 tokens were back. Used as the gateway-wide default
+(60 burst, 2/s sustained), keyed by user id when authenticated and by IP otherwise.
+
+### Why the check runs inside a Lua script
+Check-then-increment is a race. Two concurrent requests both run ZCARD, both see 9, both ZADD: 11 in a window of
+10. A Lua script runs on the Redis server with nothing interleaved: it is Redis's transaction *with branching*
+(MULTI/EXEC cannot act on a value it just read). The test `50 concurrent callers on a capacity of 10 get exactly
+10 passes` is the proof; no mock can prove atomicity, which is why those tests need a real Redis. Scripts are
+loaded once and called by SHA (`EVALSHA`); `NOSCRIPT` after a Redis restart falls back to `EVAL` once.
+
+### Keying: who is "one caller"?
+Authenticated: the user id, so 200 people behind one office NAT are 200 callers. Anonymous: the IP, the only
+handle there is, with the known weaknesses (shared NATs look like one abuser, an attacker with many IPs looks
+like many users). Rate limiting therefore runs *after* authentication. `req.ip` is correct only because nginx
+sets `X-Forwarded-For` and the gateway trusts exactly one hop (`trust proxy 1`).
+
+### Headers and the 429 contract
+Every proxied response carries `RateLimit-Limit`, `RateLimit-Remaining`, `RateLimit-Reset` (IETF RateLimit header
+fields draft, the three-header form most SDKs parse). A refusal is 429 `RATE_LIMITED` in the standard error
+shape with `Retry-After` in seconds, which browsers, axios-retry and most SDKs honour automatically. Clients
+should back off on 429, never retry immediately: that only burns their remaining budget.
+
+### Fail open or fail closed when Redis is down
+Verified: with Redis stopped, requests still passed (no RateLimit headers), readiness reported the redis check
+failed, the log shouted "rate limiter unavailable, allowing request", and limits resumed when Redis returned.
+That is fail-open, chosen because a limiter outage that takes the whole API down is a self-inflicted DoS. The
+cost: during the outage, brute force on login is unthrottled. `RATE_LIMIT_FAIL_OPEN=false` flips it. The Redis
+client is tuned to fail *fast* (no offline queue, 250 ms command timeout): a limiter that hangs for 30 s is worse
+than either choice. Redis runs with `maxmemory-policy noeviction`; limiter keys carry a TTL so they cannot fill
+it, and if something else did, writes would fail and the gateway would fail open rather than silently drop limits.
+
 *(entries continue as we build)*
