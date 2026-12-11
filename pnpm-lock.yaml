@@ -210,6 +210,49 @@ importers:
         specifier: 7.0.2
         version: 7.0.2
 
+  services/user-service:
+    dependencies:
+      '@foodflow/common':
+        specifier: workspace:*
+        version: link:../../packages/common
+      '@foodflow/config':
+        specifier: workspace:*
+        version: link:../../packages/config
+      '@foodflow/logger':
+        specifier: workspace:*
+        version: link:../../packages/logger
+      '@prisma/adapter-pg':
+        specifier: 7.10.1
+        version: 7.10.1
+      '@prisma/client':
+        specifier: 7.10.1
+        version: 7.10.1(prisma@7.10.1(@types/node@26.6.11)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2))(typescript@7.0.2)
+      express:
+        specifier: 5.3.0
+        version: 5.3.0
+    devDependencies:
+      '@types/express':
+        specifier: 5.0.6
+        version: 5.0.6
+      '@types/node':
+        specifier: 26.6.11
+        version: 26.6.11
+      '@types/supertest':
+        specifier: 7.2.1
+        version: 7.2.1
+      dotenv:
+        specifier: 18.0.10
+        version: 18.0.10
+      prisma:
+        specifier: 7.10.1
+        version: 7.10.1(@types/node@26.6.11)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
+      supertest:
+        specifier: 7.3.2
+        version: 7.3.2
+      typescript:
+        specifier: 7.0.2
+        version: 7.0.2
+
 packages:
 
   '@electric-sql/pglite-socket@0.1.3':

@@ -595,4 +595,59 @@ upstream sees a truncated body and discards it, the client gets `413`. In the co
 `client_max_body_size 1m` fires first (now with the JSON error shape); the gateway's cap is for host dev, tests,
 and any future path that bypasses nginx. Same number in both places, on purpose.
 
+## Phase 4: Core Services
+
+### Identity is not profile (Milestone 4.1)
+auth-service answers "who are you and may you call this?": credentials, sessions, roles. user-service answers
+"what do we know about you?": display name, phone, delivery addresses. They change at different rates, are read
+by different services (order and delivery need addresses, never password hashes), and have different blast
+radii when breached. Keeping them apart means a profile feature never touches the code that signs tokens. The
+join between them is one value: the user id in the token's `sub` claim, which becomes the profile's primary key.
+There is no foreign key to `users`: that table lives in another database, and database-per-service (ADR-004)
+means no service may reach into another's tables, even for referential integrity.
+
+### Lazy creation beats a synchronous call
+How does a profile come to exist? Option one: auth-service calls user-service at registration. That couples
+registration's availability to a second service and raises the question of what to do when the call fails after
+the user row is committed. Option two: publish a `UserRegistered` event and let user-service consume it, which is
+Phase 6. Option three, used now: the first authenticated request creates the row. When events arrive in Phase 6
+the same idempotent insert makes the consumer safe to replay, so nothing here is thrown away.
+
+### Prisma's upsert is not atomic; ON CONFLICT is
+The first version used `profile.upsert`. The concurrency test failed one run in three with `P2002`, a unique
+violation: when the row is missing, Prisma's upsert runs a SELECT and then an INSERT, and two transactions
+both pass the SELECT. The fix is six lines of SQL, `INSERT ... ON CONFLICT (user_id) DO NOTHING`, which
+PostgreSQL decides inside the index insert itself, with no window. Lesson: an ORM method's name describes
+intent, not the SQL it emits; when correctness under concurrency matters, read the query log or write the SQL.
+A flaky test is a bug report, not noise, and this one was right.
+
+### Ownership in the WHERE clause
+"Load the address, compare its owner to the caller, then update" has a race between the compare and the act and
+needs a 403 branch. `updateMany({ where: { id, userId } })` has neither: if the row is not the caller's, zero
+rows change and the caller gets a 404, the same answer they would get for an id that never existed. That is
+deliberate. A 403 confirms the id exists, which lets an attacker enumerate other people's addresses; a 404
+reveals nothing. Prisma's `update` only accepts a primary key in its WHERE, which is why `updateMany` and
+`deleteMany` are used even for one row.
+
+### A row lock is a per-user mutex
+"At most ten addresses" and "exactly one default" are both read-then-write rules. Under concurrency two inserts
+each count nine and both succeed. Two fixes exist: a partial unique index for the default (which Prisma's schema
+language cannot express) and serialisation. `SELECT ... FOR UPDATE` on the profile row inside the transaction
+is the serialisation: writers for the same user queue behind the lock, writers for other users proceed. The test
+fires six concurrent inserts at a limit of three and gets exactly three. Note the cost: the lock is held for the
+whole transaction, so keep that transaction short and never call another service inside it.
+
+### PUT means the whole thing
+`PUT /users/me` with `{ "displayName": "Alice" }` sets the phone to null. That is PUT by definition: the body is
+the complete new representation. The alternative, treating omitted fields as unchanged, is PATCH, and mixing
+the two in one endpoint is how clients end up unable to clear a field. One rule, documented in the schema, and
+Zod's `.default(null)` makes the output type carry no `undefined`, which `exactOptionalPropertyTypes` would
+otherwise refuse to hand to Prisma.
+
+### Unknown keys are refused, not ignored
+`{ "displayName": "x", "role": "ADMIN" }` gets a 400 naming the key. Silently dropping unknown keys is how
+mass-assignment bugs begin: a later schema change adds `role` to the model, the spread into the ORM call picks
+it up, and the old client payload becomes a privilege escalation. `.strict()` on every input schema turns that
+future bug into a present-day validation error.
+
 *(entries continue as we build)*

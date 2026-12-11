@@ -32,7 +32,11 @@ export interface Route {
 export function buildRoutes(
   env: Pick<
     Env,
-    "AUTH_SERVICE_URL" | "RESTAURANT_SERVICE_URL" | "AUTH_RATE_LIMIT" | "AUTH_RATE_LIMIT_WINDOW_SECONDS"
+    | "AUTH_SERVICE_URL"
+    | "RESTAURANT_SERVICE_URL"
+    | "USER_SERVICE_URL"
+    | "AUTH_RATE_LIMIT"
+    | "AUTH_RATE_LIMIT_WINDOW_SECONDS"
   >,
 ): Route[] {
   // Credential endpoints get a small, exact, per-IP window: this is the
@@ -59,6 +63,10 @@ export function buildRoutes(
       target: env.AUTH_SERVICE_URL,
       auth: "public",
     },
+    // Profiles: "/users/me" is any signed-in user (ownership = the token's sub);
+    // anything else under "/users" is a support/admin read of someone else.
+    { prefix: "/users/me", target: env.USER_SERVICE_URL, auth: "required" },
+    { prefix: "/users", target: env.USER_SERVICE_URL, auth: "required", roles: ["ADMIN"] },
     // Reads are open to everyone; writes need an owner (or an admin).
     {
       prefix: "/restaurants",

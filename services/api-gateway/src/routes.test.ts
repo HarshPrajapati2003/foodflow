@@ -4,6 +4,7 @@ import { buildRoutes, matchRoute } from "./routes.js";
 const routes = buildRoutes({
   AUTH_SERVICE_URL: "http://auth:4001",
   RESTAURANT_SERVICE_URL: "http://rest:4003",
+  USER_SERVICE_URL: "http://user:4002",
   AUTH_RATE_LIMIT: 10,
   AUTH_RATE_LIMIT_WINDOW_SECONDS: 60,
 });
@@ -14,6 +15,8 @@ describe("matchRoute", () => {
     expect(matchRoute(routes, "POST", "/auth/login")?.auth).toBe("public");
     expect(matchRoute(routes, "GET", "/auth")?.auth).toBe("public");
     expect(matchRoute(routes, "GET", "/auth/admin/users")?.roles).toEqual(["ADMIN"]);
+    expect(matchRoute(routes, "PUT", "/users/me/addresses/1")?.roles).toBeUndefined(); // own data: any role
+    expect(matchRoute(routes, "GET", "/users/0193e9c0-0000-7000-8000-00000000000a")?.roles).toEqual(["ADMIN"]);
   });
 
   it("matches on segment boundaries only", () => {

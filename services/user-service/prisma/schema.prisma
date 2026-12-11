@@ -1,0 +1,51 @@
+// User Service owns user_db: profile data and delivery addresses.
+// It does NOT own identity. The primary key of a profile is the id that
+// auth-service minted; there is no foreign key to users because that table
+// lives in another database, by design (database-per-service, ADR-004).
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// Created lazily on the first authenticated call (Milestone 4.1). In Phase 6
+// a UserRegistered event will seed it instead; the upsert keeps both paths safe.
+model Profile {
+  userId      String    @id @map("user_id") @db.Uuid
+  displayName String?   @map("display_name") @db.VarChar(80)
+  // E.164 ("+919876543210"): one canonical form, so lookups and SMS never guess.
+  phone       String?   @db.VarChar(16)
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  addresses Address[]
+
+  @@map("profiles")
+}
+
+model Address {
+  id         String   @id @default(uuid(7)) @db.Uuid
+  userId     String   @map("user_id") @db.Uuid
+  profile    Profile  @relation(fields: [userId], references: [userId], onDelete: Cascade)
+  label      String   @db.VarChar(40)   // "Home", "Office"
+  line1      String   @db.VarChar(120)
+  line2      String?  @db.VarChar(120)
+  city       String   @db.VarChar(80)
+  postalCode String   @map("postal_code") @db.VarChar(16)
+  country    String   @default("IN") @db.Char(2) // ISO 3166-1 alpha-2
+  latitude   Float?
+  longitude  Float?
+  // At most one true per user. PostgreSQL could enforce that with a partial
+  // unique index, which Prisma's schema language cannot express; the invariant
+  // is kept by the repository inside a transaction instead (see address-repository.ts).
+  isDefault  Boolean  @default(false) @map("is_default")
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt  DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@index([userId])
+  @@map("addresses")
+}

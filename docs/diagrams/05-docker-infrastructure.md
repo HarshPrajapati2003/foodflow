@@ -43,7 +43,9 @@ flowchart LR
   subgraph net["docker network: foodflow (no host ports for services)"]
     NGX --> GW["api-gateway :4000<br/>JWT verify (JWKS cache), route table,<br/>x-user-id / x-user-role"]
     GW -->|/auth/*  /.well-known/jwks.json| AUTH["auth-service :4001<br/>argon2id, RS256 sign, refresh rotation"]
+    GW -->|/users/*| US["user-service :4002<br/>profiles, addresses"]
     GW -->|/restaurants/*| RS["restaurant-service :4003"]
+    US --> PG
     GW -.->|GET jwks, cached| AUTH
     AUTH --> PG[(postgres:17<br/>auth_db)]
     AUTH -.->|secret file| KEY[/"/run/secrets/jwt_private_key"/]

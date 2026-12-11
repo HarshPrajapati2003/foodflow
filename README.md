@@ -65,24 +65,30 @@ Supertest · k6 · React · Vite · TanStack Query · Tailwind · GitHub Actions
 
 See the ADRs for *why* each one.
 
-## Running locally (Phase 3 state)
+## Running locally (Phase 4 state)
 
 ```powershell
 Copy-Item .env.example .env        # once; dev placeholders only
 pnpm install
 pnpm --filter @foodflow/auth-service keys:generate   # once; RS256 signing key (git-ignored)
 pnpm infra:up                      # docker compose up -d --build
+pnpm --filter @foodflow/auth-service db:migrate:deploy   # once per schema change; never on container boot
+pnpm --filter @foodflow/user-service db:migrate:deploy
 ```
 
 | What | Where |
 |---|---|
-| Public entry point (nginx → api-gateway) | http://localhost:8000 (try `/restaurants`, `/auth/register`, `/auth/login`, `/auth/me` with a Bearer token, `/.well-known/jwks.json`, `/nginx/health`) |
+| Public entry point (nginx → api-gateway) | http://localhost:8000 (try `/restaurants`, `/auth/register`, `/auth/login`, `/auth/me` with a Bearer token, `/.well-known/jwks.json`, `/users/me`, `/users/me/addresses`, `/nginx/health`) |
 | Kafka UI | http://localhost:8080 |
 | PostgreSQL / Redis / Kafka from the host | localhost:5433 / localhost:6379 / localhost:29092 |
 | Services | **not** published to the host; reachable only through nginx → api-gateway |
 
 Request path: `nginx :8000` → `api-gateway :4000` (verifies the JWT against auth-service's JWKS, stamps
-`x-user-id` / `x-user-role`, routes by path prefix) → `auth-service :4001` or `restaurant-service :4003`.
+`x-user-id` / `x-user-role`, routes by path prefix) → `auth-service :4001`, `user-service :4002` or
+`restaurant-service :4003`. The user-service (Phase 4.1) owns profiles and delivery addresses under `/users/me`;
+the profile row is created lazily on first touch and keyed by the id auth-service minted, with no cross-database
+foreign key. Ownership is in every WHERE clause (another user's address is a 404), per-user invariants (max
+addresses, one default) run under a row lock on the profile, and `GET /users/:id` is ADMIN-only.
 The route table lives in [services/api-gateway/src/routes.ts](services/api-gateway/src/routes.ts): each prefix
 declares an auth mode (`public` / `optional` / `required`) and, for writes and admin paths, the allowed roles.
 Services re-check roles themselves (`requireRole` in `@foodflow/common`). The first ADMIN is promoted by SQL,

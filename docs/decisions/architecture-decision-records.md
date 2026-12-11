@@ -161,6 +161,24 @@ different *site* would need `SameSite=None` cookies and would then rely on the O
 defence. HSTS is inert until TLS (Phase 11); `includeSubDomains` must be reviewed before any non-TLS subdomain
 goes live.
 
+## ADR-022: Profiles in a separate user-service, created lazily, keyed by the auth user id
+
+**Context.** Profile data (name, phone, addresses) is needed by order and delivery, changes often, and must not
+live beside password hashes. Something has to create the profile row after registration.
+**Options.** Profile columns in auth_db; a synchronous call from auth-service at registration; a
+`UserRegistered` event (Phase 6); lazy creation on first authenticated touch.
+**Decision.** Separate `user-service` owning `user_db` (`profiles`, `addresses`), primary key = token `sub`, no
+cross-database foreign key. Lazy creation by upsert now; the same upsert will serve the Phase 6 event consumer.
+Ownership is expressed in WHERE clauses (404, never 403, for someone else's row). Per-user invariants (address
+limit, single default) run in a transaction under `SELECT ... FOR UPDATE` on the profile row. `PUT` is full
+replacement; all input schemas are `.strict()`. `GET /users/:id` is ADMIN-only at the gateway and in the service.
+**Why.** Separate blast radius and change rate; no availability coupling between registration and profiles;
+the upsert is idempotent so switching to events later costs nothing; the row lock gives per-user serialisation
+without a global lock or a partial index Prisma cannot express.
+**Consequences.** A profile can exist for a deleted user until Phase 6 adds a `UserDeleted` consumer. Admin reads
+do not lazily create, so a never-logged-in user is a 404 there. Orders will copy the address at checkout rather
+than reference it, so later edits never rewrite history.
+
 ## ADR-011: Transactional Outbox + idempotent consumers for at-least-once delivery
 
 **Context.** The dual-write problem: writing to PostgreSQL and publishing to Kafka cannot be made atomic directly.
