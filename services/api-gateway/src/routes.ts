@@ -68,6 +68,14 @@ export function buildRoutes(
     { prefix: "/users/me", target: env.USER_SERVICE_URL, auth: "required" },
     { prefix: "/users", target: env.USER_SERVICE_URL, auth: "required", roles: ["ADMIN"] },
     // Reads are open to everyone; writes need an owner (or an admin).
+    // "/restaurants/mine" is the owner's dashboard list: never public, never
+    // an id. Longest prefix wins, so it beats both "/restaurants" rules.
+    {
+      prefix: "/restaurants/mine",
+      target: env.RESTAURANT_SERVICE_URL,
+      auth: "required",
+      roles: ["RESTAURANT_OWNER"],
+    },
     {
       prefix: "/restaurants",
       target: env.RESTAURANT_SERVICE_URL,

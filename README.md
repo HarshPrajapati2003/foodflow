@@ -36,7 +36,7 @@ foodflow/
     api-gateway/                 Auth verification, rate limiting, routing
     auth-service/                Credentials, JWT issuing, refresh tokens, RBAC
     user-service/                Profiles, addresses
-    restaurant-service/          Restaurants, owners, operating hours
+    restaurant-service/          Restaurants, ownership, lifecycle status, public browsing
     menu-service/                Menu items, categories, availability, prices
     cart-service/                Carts (Redis-backed)
     order-service/               Order lifecycle, saga state, outbox
@@ -74,11 +74,12 @@ pnpm --filter @foodflow/auth-service keys:generate   # once; RS256 signing key (
 pnpm infra:up                      # docker compose up -d --build
 pnpm --filter @foodflow/auth-service db:migrate:deploy   # once per schema change; never on container boot
 pnpm --filter @foodflow/user-service db:migrate:deploy
+pnpm --filter @foodflow/restaurant-service db:migrate:deploy
 ```
 
 | What | Where |
 |---|---|
-| Public entry point (nginx → api-gateway) | http://localhost:8000 (try `/restaurants`, `/auth/register`, `/auth/login`, `/auth/me` with a Bearer token, `/.well-known/jwks.json`, `/users/me`, `/users/me/addresses`, `/nginx/health`) |
+| Public entry point (nginx → api-gateway) | http://localhost:8000 (try `/restaurants`, `/auth/register`, `/auth/login`, `/auth/me` with a Bearer token, `/.well-known/jwks.json`, `/users/me`, `/users/me/addresses`, `/restaurants?city=Pune`, `/restaurants/mine`, `PATCH /restaurants/:id/status`, `/nginx/health`) |
 | Kafka UI | http://localhost:8080 |
 | PostgreSQL / Redis / Kafka from the host | localhost:5433 / localhost:6379 / localhost:29092 |
 | Services | **not** published to the host; reachable only through nginx → api-gateway |
@@ -89,6 +90,10 @@ Request path: `nginx :8000` → `api-gateway :4000` (verifies the JWT against au
 the profile row is created lazily on first touch and keyed by the id auth-service minted, with no cross-database
 foreign key. Ownership is in every WHERE clause (another user's address is a 404), per-user invariants (max
 addresses, one default) run under a row lock on the profile, and `GET /users/:id` is ADMIN-only.
+The restaurant-service (Phase 4.2) owns `restaurant_db`: RESTAURANT_OWNERs register restaurants (DRAFT), publish
+them (ACTIVE), and edit or delete only their own (ownership and visibility are WHERE clauses, so another owner's
+draft is a 404). Only an ADMIN suspends or reinstates; status changes are compare-and-set (409 if the state moved).
+The public list shows ACTIVE restaurants, filtered by city, keyset-paginated with an opaque `cursor`.
 The route table lives in [services/api-gateway/src/routes.ts](services/api-gateway/src/routes.ts): each prefix
 declares an auth mode (`public` / `optional` / `required`) and, for writes and admin paths, the allowed roles.
 Services re-check roles themselves (`requireRole` in `@foodflow/common`). The first ADMIN is promoted by SQL,

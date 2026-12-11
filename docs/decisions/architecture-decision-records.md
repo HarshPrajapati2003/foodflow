@@ -179,6 +179,32 @@ without a global lock or a partial index Prisma cannot express.
 do not lazily create, so a never-logged-in user is a 404 there. Orders will copy the address at checkout rather
 than reference it, so later edits never rewrite history.
 
+## ADR-023: Restaurant lifecycle by role, visibility and ownership in queries, compare-and-set status changes
+
+**Context.** The restaurant-service placeholder had to become real CRUD. Open questions: who may create, edit,
+publish, suspend and delete a restaurant; how a draft stays invisible; how to page a public list; how to keep
+slugs unique; how status changes behave under concurrency.
+**Options.** Ownership checked in the gateway (it has no data) or in the service; load-compare-act or ownership in
+the WHERE clause; booleans (`isPublished`, `isSuspended`) or one status enum with a transition table; row locks
+(as in 4.1) or compare-and-set for status; OFFSET or keyset pagination; pre-checking slugs or relying on the index;
+hard delete, soft delete, or delete-drafts-only.
+**Decision.** `restaurant-service` owns `restaurant_db` (`restaurants`, `owner_id` = token `sub`, no cross-database
+FK). Only RESTAURANT_OWNER creates (an admin-owned restaurant is not a state we want); owner writes carry
+`owner_id` in the WHERE clause (404, never 403). Reads carry visibility in the WHERE clause: ACTIVE to all, any
+status to the owner and to admins. One `status` enum (DRAFT, ACTIVE, SUSPENDED) with a transition table keyed by
+role: owner DRAFT→ACTIVE; admin DRAFT/ACTIVE→SUSPENDED and SUSPENDED→ACTIVE. Status changes are compare-and-set
+(`UPDATE ... WHERE id AND status = expected`, 409 on zero rows). Public list is keyset-paginated by uuid v7 id with
+`limit + 1` lookahead and an opaque cursor. Slugs are name + 6-hex suffix, unique index, P2002 retried once.
+`DELETE` only for drafts; live restaurants are retired by status. Gateway: `/restaurants/mine` RESTAURANT_OWNER
+only; writes under `/restaurants` RESTAURANT_OWNER or ADMIN; reads optional auth.
+**Why.** The service has the data ownership needs; WHERE-clause ownership has no race and leaks nothing; the
+transition table is the whole policy in one place and respects flat roles; compare-and-set fits rare conflicts
+with a single-row rule and holds no lock; keyset is O(1) per page and stable under inserts; the index is the
+only reliable uniqueness check; dangling ids across databases are worse than a 409.
+**Consequences.** No jump-to-page-N. A renamed restaurant keeps its slug. Other services will learn about
+suspensions through events (Phase 6); until then they must tolerate a 404 from this service. Hours are plain
+"HH:MM" strings; "is it open now" needs the restaurant's timezone and is deferred.
+
 ## ADR-011: Transactional Outbox + idempotent consumers for at-least-once delivery
 
 **Context.** The dual-write problem: writing to PostgreSQL and publishing to Kafka cannot be made atomic directly.

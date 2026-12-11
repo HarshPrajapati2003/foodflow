@@ -1,0 +1,53 @@
+// Restaurant Service owns restaurant_db: the restaurant record, who owns it,
+// and where it is in its lifecycle. Menus are a separate service (4.3) and
+// reference a restaurant by id only; there is no cross-database foreign key.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// Lifecycle. DRAFT = created, not yet listed. ACTIVE = publicly listed.
+// SUSPENDED = taken down by an admin; the owner cannot undo that.
+// Transitions are enforced in the repository, not here: who may move a
+// restaurant between states depends on the caller's role.
+enum RestaurantStatus {
+  DRAFT
+  ACTIVE
+  SUSPENDED
+}
+
+model Restaurant {
+  id          String           @id @default(uuid(7)) @db.Uuid
+  // The token `sub` of the RESTAURANT_OWNER who created it. Not a foreign
+  // key: users live in auth_db. This column IS the ownership check: every
+  // owner write carries it in the WHERE clause.
+  ownerId     String           @map("owner_id") @db.Uuid
+  name        String           @db.VarChar(80)
+  // URL-safe handle ("tandoor-house-3f9a1c"). Unique so a menu link is stable.
+  slug        String           @unique @db.VarChar(100)
+  description String?          @db.VarChar(500)
+  cuisines    String[]         @db.VarChar(30)
+  phone       String?          @db.VarChar(16)
+  addressLine1 String          @map("address_line1") @db.VarChar(120)
+  city        String           @db.VarChar(80)
+  postalCode  String           @map("postal_code") @db.VarChar(16)
+  country     String           @default("IN") @db.Char(2)
+  latitude    Float
+  longitude   Float
+  // Local wall-clock "HH:MM". Closing before opening means overnight (22:00 - 02:00).
+  opensAt     String           @map("opens_at") @db.Char(5)
+  closesAt    String           @map("closes_at") @db.Char(5)
+  status      RestaurantStatus @default(DRAFT)
+  createdAt   DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime         @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@index([ownerId])
+  // The public list is always "ACTIVE, in this city, keyset by id".
+  @@index([status, city, id])
+  @@map("restaurants")
+}

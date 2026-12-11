@@ -650,4 +650,53 @@ mass-assignment bugs begin: a later schema change adds `role` to the model, the 
 it up, and the old client payload becomes a privilege escalation. `.strict()` on every input schema turns that
 future bug into a present-day validation error.
 
+### Visibility is a WHERE clause too (Milestone 4.2)
+4.1 put ownership in the WHERE clause for writes. 4.2 does the same for reads. `GET /restaurants/:id` runs
+`WHERE id = $1 AND (status = 'ACTIVE' OR owner_id = $caller)`, or just `WHERE id = $1` for an admin. A draft
+is a 404 to the public, a 200 to its owner, from one query, with no "load, then decide whether to show" branch
+that could be forgotten on the next endpoint. The public list is the same idea: `WHERE status = 'ACTIVE'`
+is part of the query, not a filter applied in JavaScript after fetching everything.
+
+### A lifecycle is a transition table keyed by role
+DRAFT, ACTIVE and SUSPENDED are not three booleans; they are one state and a table of allowed moves. The owner
+may publish a draft. Only an admin may suspend, and only an admin may lift a suspension. ADMIN cannot publish
+someone's draft: that is the owner's business decision, and the flat-roles rule from 3.5 ("ADMIN is not a
+superset") pays off here. The table is a dozen lines and is the entire policy; a wrong move is a 409
+`INVALID_STATUS_TRANSITION` carrying `from` and `to`, so the client can explain it.
+
+### Compare-and-set, the optimistic cousin of the row lock
+4.1 serialised writers with `SELECT ... FOR UPDATE`: pessimistic, writers queue. 4.2 changes status with
+`UPDATE ... WHERE id = $1 AND status = $expected`: optimistic, nobody waits. The caller reads the row, decides
+the move is legal from that state, and writes with the WHERE insisting the state is still what it read. If a
+concurrent change got there first, zero rows match and the caller gets a 409 `STATUS_CHANGED` and reloads. The
+test fires six publishes at once and exactly one wins. Rule of thumb: lock when conflicts are common or the
+invariant spans several rows (address count); compare-and-set when conflicts are rare and the rule is "from
+THIS state to THAT", which a WHERE can express exactly. Version columns generalise this to any update.
+
+### Keyset pagination: "after this id", not "skip N rows"
+`OFFSET 1000 LIMIT 20` makes PostgreSQL fetch and discard a thousand rows, and if a row is inserted between
+two page requests every later item shifts by one, so page 2 repeats the last item of page 1. Keyset
+pagination asks for "rows with id > the last id I saw, limit 20": constant cost, an index-only seek on
+`(status, city, id)`, and inserts cannot shift the window. It works because uuid v7 ids are time-ordered.
+The service fetches `limit + 1` rows: the extra one answers "is there a next page?" without a COUNT. The cursor
+is opaque to clients; they pass back what they were given. The cost is that you cannot jump to page 37.
+
+### Let the unique index be the referee
+The slug is derived from the name plus a six-hex-digit suffix and declared `@unique`. The code does not check
+whether a slug is free before inserting: a pre-check can pass for two concurrent inserts and both would then
+fail on the index anyway. Instead it inserts, catches Prisma's `P2002`, and retries once with a new suffix.
+Same lesson as the 4.1 ON CONFLICT fix: a uniqueness rule is only real when the database enforces it.
+
+### Delete only what nothing else references
+A published restaurant may be referenced by menus, carts and orders in other databases, where no foreign key
+can stop a delete. So `DELETE` is allowed only for drafts; a live restaurant is retired by status. The service
+answers 409 `RESTAURANT_NOT_DRAFT` rather than deleting and leaving dangling ids across the platform. Phase 6
+adds a `RestaurantSuspended` event so dependent services can react instead of discovering a hole.
+
+### Cache-Control is per response, not per route
+The public catalogue is identical for everyone, so it carries `public, max-age=30`: nginx or a CDN may keep it
+and the database sees one query per half minute per city. A draft or suspended restaurant is shown only to its
+owner or an admin, so that response carries `no-store`: a shared cache must never serve it to the next caller.
+Same endpoint, different header, decided from the row that was actually returned.
+
 *(entries continue as we build)*

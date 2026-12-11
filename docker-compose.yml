@@ -117,14 +117,15 @@ services:
       SERVICE_NAME: restaurant-service
       PORT: 4003
       LOG_LEVEL: info
-      # Not consumed yet (Phase 4). Shown here so you see the shape:
+      # Owns restaurant_db only (Phase 4.2). Redis and Kafka arrive with later milestones.
       DATABASE_URL: postgresql://restaurant_svc:${SERVICE_DB_PASSWORD}@postgres:5432/restaurant_db
-      REDIS_URL: redis://redis:6379
-      KAFKA_BROKERS: kafka:9092
     # No "ports:" any more. The service is reachable ONLY on the private network,
     # through nginx. "expose" is documentation: it publishes nothing to the host.
     expose:
       - "4003"
+    depends_on:
+      postgres:
+        condition: service_healthy
     networks: [foodflow]
 
   # ---------------------------------------------------------------- User Service

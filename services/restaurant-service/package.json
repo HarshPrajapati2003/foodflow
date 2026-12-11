@@ -2,26 +2,35 @@
   "name": "@foodflow/restaurant-service",
   "version": "0.1.0",
   "private": true,
-  "description": "Restaurant registration, operating hours, and order acceptance",
+  "description": "Restaurant registration, ownership, lifecycle status and public browsing",
   "type": "module",
   "main": "./dist/server.js",
   "scripts": {
     "dev": "tsx watch --env-file=.env src/server.ts",
     "start": "node dist/server.js",
-    "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "vitest run --passWithNoTests"
+    "build": "prisma generate && tsc -p tsconfig.json",
+    "typecheck": "prisma generate && tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "db:generate": "prisma generate",
+    "db:migrate": "prisma migrate dev",
+    "db:migrate:deploy": "prisma migrate deploy",
+    "db:migrate:test": "node --env-file=.env.test node_modules/prisma/build/index.js migrate deploy",
+    "db:studio": "prisma studio"
   },
   "dependencies": {
     "@foodflow/common": "workspace:*",
     "@foodflow/config": "workspace:*",
     "@foodflow/logger": "workspace:*",
+    "@prisma/adapter-pg": "7.10.1",
+    "@prisma/client": "7.10.1",
     "express": "5.3.0"
   },
   "devDependencies": {
     "@types/express": "5.0.6",
     "@types/node": "26.6.11",
     "@types/supertest": "7.2.1",
+    "dotenv": "18.0.10",
+    "prisma": "7.10.1",
     "supertest": "7.3.2",
     "typescript": "7.0.2"
   },

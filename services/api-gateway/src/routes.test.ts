@@ -29,6 +29,8 @@ describe("matchRoute", () => {
     expect(matchRoute(routes, "GET", "/restaurants")?.auth).toBe("optional");
     expect(matchRoute(routes, "POST", "/restaurants")?.roles).toEqual(["RESTAURANT_OWNER", "ADMIN"]);
     expect(matchRoute(routes, "DELETE", "/restaurants/7")?.auth).toBe("required");
+    expect(matchRoute(routes, "GET", "/restaurants/mine")?.roles).toEqual(["RESTAURANT_OWNER"]);
+    expect(matchRoute(routes, "PATCH", "/restaurants/7/status")?.roles).toEqual(["RESTAURANT_OWNER", "ADMIN"]);
   });
 
   it("gives credential endpoints their own sliding-window policy", () => {

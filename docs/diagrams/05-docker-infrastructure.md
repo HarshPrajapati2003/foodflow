@@ -44,12 +44,12 @@ flowchart LR
     NGX --> GW["api-gateway :4000<br/>JWT verify (JWKS cache), route table,<br/>x-user-id / x-user-role"]
     GW -->|/auth/*  /.well-known/jwks.json| AUTH["auth-service :4001<br/>argon2id, RS256 sign, refresh rotation"]
     GW -->|/users/*| US["user-service :4002<br/>profiles, addresses"]
-    GW -->|/restaurants/*| RS["restaurant-service :4003"]
+    GW -->|/restaurants/*| RS["restaurant-service :4003<br/>lifecycle, ownership, catalogue"]
     US --> PG
+    RS --> PG
     GW -.->|GET jwks, cached| AUTH
-    AUTH --> PG[(postgres:17<br/>auth_db)]
+    AUTH --> PG[(postgres:17<br/>auth_db · user_db · restaurant_db)]
     AUTH -.->|secret file| KEY[/"/run/secrets/jwt_private_key"/]
-    RS -.->|Phase 4| PG
     RS -.->|Phase 7| REDIS[(redis:7 AOF)]
     RS -.->|Phase 6| KAFKA[(kafka 3.9 KRaft)]
     KAFKA --> KUI["kafka-ui :8080"]
