@@ -1,0 +1,54 @@
+// Menu Service owns menu_db: categories and items, grouped by restaurant.
+// `restaurant_id` is a plain column: restaurants live in restaurant_db, and
+// "is this restaurant yours / is it listed?" is asked over HTTP (see
+// src/restaurants/restaurant-lookup.ts), never through a foreign key.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model MenuCategory {
+  id           String     @id @default(uuid(7)) @db.Uuid
+  restaurantId String     @map("restaurant_id") @db.Uuid
+  name         String     @db.VarChar(60)
+  // Owner-controlled display order; ties broken by id (creation order).
+  sortOrder    Int        @default(0) @map("sort_order")
+  createdAt    DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt    DateTime   @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  items MenuItem[]
+
+  // Two "Starters" in one menu is a data-entry error, not a feature.
+  @@unique([restaurantId, name])
+  @@map("menu_categories")
+}
+
+model MenuItem {
+  id           String       @id @default(uuid(7)) @db.Uuid
+  restaurantId String       @map("restaurant_id") @db.Uuid
+  categoryId   String       @map("category_id") @db.Uuid
+  // Deleting a category deletes its items: an item without a section cannot be shown.
+  category     MenuCategory @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+  name         String       @db.VarChar(80)
+  description  String?      @db.VarChar(300)
+  // Money as an INTEGER in minor units (paise). Never a float: 0.1 + 0.2 != 0.3,
+  // and a menu that sums to the wrong paisa is a support ticket per order.
+  priceMinor   Int          @map("price_minor")
+  currency     String       @default("INR") @db.Char(3)
+  isVeg        Boolean      @default(false) @map("is_veg")
+  // "Sold out" toggle. Kept in the menu payload so the UI can grey it out
+  // rather than make it vanish.
+  isAvailable  Boolean      @default(true) @map("is_available")
+  sortOrder    Int          @default(0) @map("sort_order")
+  createdAt    DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt    DateTime     @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@index([restaurantId])
+  @@index([categoryId])
+  @@map("menu_items")
+}

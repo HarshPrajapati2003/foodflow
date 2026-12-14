@@ -37,7 +37,7 @@ foodflow/
     auth-service/                Credentials, JWT issuing, refresh tokens, RBAC
     user-service/                Profiles, addresses
     restaurant-service/          Restaurants, ownership, lifecycle status, public browsing
-    menu-service/                Menu items, categories, availability, prices
+    menu-service/                Categories, items, availability, cache-aside menu reads
     cart-service/                Carts (Redis-backed)
     order-service/               Order lifecycle, saga state, outbox
     payment-service/             Mock PSP integration, idempotent charges, refunds
@@ -75,18 +75,19 @@ pnpm infra:up                      # docker compose up -d --build
 pnpm --filter @foodflow/auth-service db:migrate:deploy   # once per schema change; never on container boot
 pnpm --filter @foodflow/user-service db:migrate:deploy
 pnpm --filter @foodflow/restaurant-service db:migrate:deploy
+pnpm --filter @foodflow/menu-service db:migrate:deploy
 ```
 
 | What | Where |
 |---|---|
-| Public entry point (nginx → api-gateway) | http://localhost:8000 (try `/restaurants`, `/auth/register`, `/auth/login`, `/auth/me` with a Bearer token, `/.well-known/jwks.json`, `/users/me`, `/users/me/addresses`, `/restaurants?city=Pune`, `/restaurants/mine`, `PATCH /restaurants/:id/status`, `/nginx/health`) |
+| Public entry point (nginx → api-gateway) | http://localhost:8000 (try `/restaurants`, `/auth/register`, `/auth/login`, `/auth/me` with a Bearer token, `/.well-known/jwks.json`, `/users/me`, `/users/me/addresses`, `/restaurants?city=Pune`, `/restaurants/mine`, `PATCH /restaurants/:id/status`, `/menus/:restaurantId` (watch `X-Cache`), `/nginx/health`) |
 | Kafka UI | http://localhost:8080 |
 | PostgreSQL / Redis / Kafka from the host | localhost:5433 / localhost:6379 / localhost:29092 |
 | Services | **not** published to the host; reachable only through nginx → api-gateway |
 
 Request path: `nginx :8000` → `api-gateway :4000` (verifies the JWT against auth-service's JWKS, stamps
-`x-user-id` / `x-user-role`, routes by path prefix) → `auth-service :4001`, `user-service :4002` or
-`restaurant-service :4003`. The user-service (Phase 4.1) owns profiles and delivery addresses under `/users/me`;
+`x-user-id` / `x-user-role`, routes by path prefix) → `auth-service :4001`, `user-service :4002`,
+`restaurant-service :4003` or `menu-service :4004`. The user-service (Phase 4.1) owns profiles and delivery addresses under `/users/me`;
 the profile row is created lazily on first touch and keyed by the id auth-service minted, with no cross-database
 foreign key. Ownership is in every WHERE clause (another user's address is a 404), per-user invariants (max
 addresses, one default) run under a row lock on the profile, and `GET /users/:id` is ADMIN-only.
@@ -94,6 +95,11 @@ The restaurant-service (Phase 4.2) owns `restaurant_db`: RESTAURANT_OWNERs regis
 them (ACTIVE), and edit or delete only their own (ownership and visibility are WHERE clauses, so another owner's
 draft is a 404). Only an ADMIN suspends or reinstates; status changes are compare-and-set (409 if the state moved).
 The public list shows ACTIVE restaurants, filtered by city, keyset-paginated with an opaque `cursor`.
+The menu-service (Phase 4.3, `:4004`) owns `menu_db`: categories and items (integer prices in paise) under
+`/menus/:restaurantId`. Public menu reads are cache-aside in Redis (60 s TTL, `X-Cache: HIT|MISS`, every write
+deletes the key; Redis down = slower, not broken). "Is this your restaurant?" is asked of restaurant-service at
+`GET /internal/restaurants/:id`, a private-network endpoint with no gateway route, with a 2 s timeout and 503 on
+failure (never a false 404).
 The route table lives in [services/api-gateway/src/routes.ts](services/api-gateway/src/routes.ts): each prefix
 declares an auth mode (`public` / `optional` / `required`) and, for writes and admin paths, the allowed roles.
 Services re-check roles themselves (`requireRole` in `@foodflow/common`). The first ADMIN is promoted by SQL,

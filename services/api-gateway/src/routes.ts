@@ -35,6 +35,7 @@ export function buildRoutes(
     | "AUTH_SERVICE_URL"
     | "RESTAURANT_SERVICE_URL"
     | "USER_SERVICE_URL"
+    | "MENU_SERVICE_URL"
     | "AUTH_RATE_LIMIT"
     | "AUTH_RATE_LIMIT_WINDOW_SECONDS"
   >,
@@ -88,6 +89,19 @@ export function buildRoutes(
       target: env.RESTAURANT_SERVICE_URL,
       auth: "optional",
     },
+    // Menus: "/menus/:restaurantId". The first path segment names the owning
+    // service, so the table stays a list of prefixes. Reads are public (the
+    // service hides drafts itself); writes are the restaurant owner's.
+    {
+      prefix: "/menus",
+      target: env.MENU_SERVICE_URL,
+      methods: ["POST", "PUT", "PATCH", "DELETE"],
+      auth: "required",
+      roles: ["RESTAURANT_OWNER"],
+    },
+    { prefix: "/menus", target: env.MENU_SERVICE_URL, auth: "optional" },
+    // NOTE: no "/internal" prefix anywhere. Service-to-service endpoints are
+    // unreachable from outside by construction, not by an allow/deny rule.
   ];
 }
 

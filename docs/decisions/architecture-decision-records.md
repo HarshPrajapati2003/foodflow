@@ -205,6 +205,30 @@ only reliable uniqueness check; dangling ids across databases are worse than a 4
 suspensions through events (Phase 6); until then they must tolerate a 404 from this service. Hours are plain
 "HH:MM" strings; "is it open now" needs the restaurant's timezone and is deferred.
 
+## ADR-024: Menu-service with cache-aside reads, an internal restaurant lookup, and `/menus` as its own prefix
+
+**Context.** Menus are read far more than written and are needed by the browse flow, the cart and the order.
+Menu-service must also answer "may this caller edit this restaurant's menu?" and "is this restaurant listed?",
+facts owned by restaurant-service in another database.
+**Options.** For reads: no cache; cache-aside in Redis; read-through/write-through layer; HTTP caching only. For
+the cross-service facts: a synchronous internal HTTP call; replicating owner/status into menu_db via events
+(Phase 6); trusting a client-supplied owner id. For URLs: `/restaurants/:id/menu` with pattern routing at the
+gateway, or `/menus/:restaurantId` with prefix routing.
+**Decision.** `menu-service` owns `menu_db` (`menu_categories` unique per restaurant+name, `menu_items` with
+integer `price_minor`, cascade on category delete). Public `GET /menus/:restaurantId` is cache-aside in Redis
+(`menu:<id>`, TTL 60 s); every write deletes the key after the database commit. The restaurant summary
+(id, owner, status) comes from `GET /internal/restaurants/:id` on restaurant-service with a 2 s timeout, 404→null,
+anything else→503, request id forwarded; it is cached for 30 s, never when absent. Writes require
+RESTAURANT_OWNER and the restaurant's owner id to equal the caller's (else 404). Visibility mirrors 4.2. Redis
+failures degrade to the database; `X-Cache: HIT|MISS` exposes the outcome. `/internal` has no gateway route.
+**Why.** Cache-aside is the pattern you can build from GET/SET/DEL and whose failure modes (stale window,
+invalidation race) are explicit and bounded by the TTL; the synchronous lookup is the minimum that makes
+ownership real today and will be replaced, not rewritten, by events; prefix-only routing keeps the gateway
+simple; negative caching would turn transient errors into pinned "not found".
+**Consequences.** A suspended restaurant's menu can stay visible for up to 30 s; a menu can be stale for up to
+60 s after a lost invalidation race. Menu reads depend on restaurant-service being reachable (a 503 when it is
+not) until Phase 6 replicates the summary locally. No retries or circuit breaker yet (Milestone 4.5).
+
 ## ADR-011: Transactional Outbox + idempotent consumers for at-least-once delivery
 
 **Context.** The dual-write problem: writing to PostgreSQL and publishing to Kafka cannot be made atomic directly.

@@ -45,10 +45,14 @@ flowchart LR
     GW -->|/auth/*  /.well-known/jwks.json| AUTH["auth-service :4001<br/>argon2id, RS256 sign, refresh rotation"]
     GW -->|/users/*| US["user-service :4002<br/>profiles, addresses"]
     GW -->|/restaurants/*| RS["restaurant-service :4003<br/>lifecycle, ownership, catalogue"]
+    GW -->|/menus/*| MS["menu-service :4004<br/>categories, items, cache-aside"]
     US --> PG
     RS --> PG
+    MS --> PG
+    MS -->|menu:&lt;id&gt; 60s| REDIS
+    MS -->|GET /internal/restaurants/:id<br/>2s timeout| RS
     GW -.->|GET jwks, cached| AUTH
-    AUTH --> PG[(postgres:17<br/>auth_db · user_db · restaurant_db)]
+    AUTH --> PG[(postgres:17<br/>auth_db · user_db · restaurant_db · menu_db)]
     AUTH -.->|secret file| KEY[/"/run/secrets/jwt_private_key"/]
     RS -.->|Phase 7| REDIS[(redis:7 AOF)]
     RS -.->|Phase 6| KAFKA[(kafka 3.9 KRaft)]

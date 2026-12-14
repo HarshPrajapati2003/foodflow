@@ -179,6 +179,17 @@ describe("ownership", () => {
   });
 });
 
+describe("GET /internal/restaurants/:id", () => {
+  it("answers id, owner and status for any state, without visibility rules, and 404 for unknown ids", async () => {
+    const id = await create();
+    const res = await request(app).get(`/internal/restaurants/${id}`); // no identity headers at all
+    expect(res.status).toBe(200);
+    expect(res.body.data.restaurant).toEqual({ id, ownerId: owner, status: "DRAFT" });
+    expect(res.headers["cache-control"]).toBe("no-store");
+    expect((await request(app).get(`/internal/restaurants/${admin}`)).status).toBe(404);
+  });
+});
+
 describe("lifecycle", () => {
   it("owner publishes a draft; only an admin suspends and reinstates; wrong moves are 409", async () => {
     const id = await create();

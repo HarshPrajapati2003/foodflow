@@ -10,6 +10,7 @@ import {
   type HealthCheck,
 } from "@foodflow/common";
 import type { Db } from "./db.js";
+import { internalRouter } from "./internal/internal-router.js";
 import { RestaurantRepository } from "./restaurants/restaurant-repository.js";
 import { restaurantRouter } from "./restaurants/restaurant-router.js";
 import { RestaurantService } from "./restaurants/restaurant-service.js";
@@ -48,6 +49,8 @@ export function createApp(deps: AppDeps): Express {
   app.use(express.json({ limit: "100kb" }));
 
   app.use("/restaurants", restaurantRouter(new RestaurantService(new RestaurantRepository(deps.db))));
+  // Private-network only (no gateway route for "/internal"): used by other services.
+  app.use("/internal", internalRouter(deps.db));
 
   app.use(notFoundHandler());
   app.use(errorHandler(deps.logger));

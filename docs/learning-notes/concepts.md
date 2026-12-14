@@ -699,4 +699,61 @@ and the database sees one query per half minute per city. A draft or suspended r
 owner or an admin, so that response carries `no-store`: a shared cache must never serve it to the next caller.
 Same endpoint, different header, decided from the row that was actually returned.
 
+### Cache-aside: the application owns both sides (Milestone 4.3)
+Read: look in Redis; on a hit return it; on a miss read PostgreSQL, write the result to Redis with a TTL, return
+it. Write: change PostgreSQL, then delete the Redis key. Redis knows nothing about the database and the database
+nothing about Redis; the service code is the only thing that keeps them related. A hot menu costs one GET
+instead of a two-table join, and the `X-Cache: HIT` header makes the effect visible in curl. Compare
+read-through (the cache itself fetches on a miss) and write-through (every write updates the cache): both move
+the logic into a cache layer, which Redis does not provide out of the box. Cache-aside is the one you can build
+with GET, SET EX and DEL.
+
+### The stale window, and why the TTL is short
+"Write to the database, then delete the key" is not atomic. A reader that misses just before the write and
+sets just after the delete puts the OLD menu back in the cache. Nothing in 4.3 prevents that race; the TTL
+bounds the damage to sixty seconds, which is why the TTL is sixty seconds and not an hour. Known refinements:
+delete the key twice with a short delay, store a version number and include it in the key, or cache only
+through events (Phase 6). Phase 7 measures whether the race ever happens before anything is added.
+
+### A cache is an optimisation, never a dependency
+Every cache method swallows Redis errors. A failed read is a miss, a failed write is a no-op, and the only
+visible effect is a warn log and a slower response. The test starts the app against a dead Redis port and
+still gets a 200 with `X-Cache: MISS`. The connection is configured to fail fast (no offline queue, 250 ms
+command timeout): a cache that blocks for thirty seconds is worse than no cache. One exception in log level: a
+failed DELETE is logged as an error, because the database already changed and readers may see stale data
+until the TTL clears it. Readiness lists Redis so an operator can see it is down, but the service stays up.
+
+### The first service-to-service call
+Menu-service must know who owns a restaurant and whether it is listed, and that fact lives in another database.
+No foreign key can cross that boundary, so it asks over HTTP: `GET /internal/restaurants/:id` on
+restaurant-service, answering only id, owner and status. Three rules make the call safe. A timeout, so a slow
+dependency is treated as a down one instead of hanging every menu request with it. A 5xx or a timeout becomes
+a 503 for the caller, never a 404: "I don't know" must not be mistaken for "no", or an outage would get cached
+as "this restaurant does not exist". And the request id travels in the `x-request-id` header, so one id in the
+logs tells the story across both services. Retries and a circuit breaker are Milestone 4.5.
+
+### "/internal" is unreachable by construction
+The gateway's route table has no `/internal` prefix, so from outside those endpoints are a 404 before any
+proxying happens. There is no deny rule to misconfigure and nothing to forget when a new internal endpoint is
+added; the public surface is the list of prefixes and nothing else. Inside the private network any service may
+call it, which is the same trust boundary the identity headers already rely on.
+
+### The first path segment names the owning service
+`/restaurants/:id/menu` reads nicely but would be routed, by prefix, to restaurant-service. The menu lives
+under `/menus/:restaurantId` instead, so the gateway stays a list of prefixes with no pattern matching. A URL
+convention that mirrors ownership keeps routing trivial and makes it obvious, from the path alone, which
+service to look in when something breaks.
+
+### Never cache a negative answer you did not verify
+The restaurant summary is cached for thirty seconds, which also means a suspension takes up to thirty seconds
+to hide a menu. That is accepted. What is not cached is "not found": a transient wrong answer would become a
+thirty-second one, and someone could pin "does not exist" onto a restaurant about to be published by
+requesting its menu first. Cache the facts you got; do not cache the absence of facts.
+
+### Money is an integer
+Prices are stored and transported as integers in minor units (24900 paise, never 249.00 rupees). Floating
+point cannot represent most decimal fractions, so a menu of floats sums to the wrong paisa and every order
+becomes a reconciliation ticket. Clients format for display; servers only ever add, compare and multiply whole
+numbers. The schema rejects a non-integer price with a 400 before it reaches the database.
+
 *(entries continue as we build)*
