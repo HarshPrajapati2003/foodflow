@@ -730,7 +730,7 @@ restaurant-service, answering only id, owner and status. Three rules make the ca
 dependency is treated as a down one instead of hanging every menu request with it. A 5xx or a timeout becomes
 a 503 for the caller, never a 404: "I don't know" must not be mistaken for "no", or an outage would get cached
 as "this restaurant does not exist". And the request id travels in the `x-request-id` header, so one id in the
-logs tells the story across both services. Retries and a circuit breaker are Milestone 4.5.
+logs tells the story across both services. Retries and a circuit breaker arrived in Milestone 4.5.
 
 ### "/internal" is unreachable by construction
 The gateway's route table has no `/internal` prefix, so from outside those endpoints are a 404 before any
@@ -804,5 +804,59 @@ needs the menu, and then it is a 503.
 `/cart`, not `/carts/:id`. The cart is the token's `sub`, stamped by the gateway, and the URL has no place to
 name anyone else's. Authorisation by construction: there is no ownership check to write because there is no
 parameter to get wrong.
+
+### One client for every internal call (Milestone 4.5)
+Milestones 4.3 and 4.4 each hand-wrote "fetch with a timeout". Two copies of a minimum is already a smell, and
+the minimum was not enough. `InternalClient` in `@foodflow/common` now owns the four rules every
+service-to-service GET follows: a per-attempt timeout, retries with backoff, a retry budget and a circuit
+breaker. The adapters in each service (`HttpRestaurantLookup`, `HttpItemLookup`) shrank to "the path and the
+body shape", which is all a caller should know about a dependency. Behaviour that must be identical everywhere
+belongs in one place; the next service that calls another gets it for free and cannot get it subtly wrong.
+
+### Retry only what is safe to repeat
+A retried request may execute twice: the first attempt could have succeeded while its response was lost. For a
+GET that is harmless. For "create order" or "charge card" it is a duplicate. So the client retries GET only, and
+there is no POST method on it yet: a POST client arrives with the idempotency-key convention in Phase 5, where
+the server can recognise "this is the same request again" and answer the same way. Retrying what is not
+idempotent is not resilience, it is a bug generator with a delay.
+
+### Backoff with full jitter
+Immediate retries hit a dependency while it is still struggling; fixed-interval retries from a thousand callers
+arrive together as a wave. The delay before attempt *n* is a random number between 0 and
+`min(max, base * 2^(n-1))`: exponential, so the pressure eases quickly, and fully random inside the cap, so
+callers spread out instead of synchronising. The AWS Architecture blog's "exponential backoff and jitter" post
+is the reference; full jitter has the best total-work and completion-time curves of the variants it measures.
+
+### The retry budget: retries as a fraction of traffic
+"Three attempts per request" bounds one request, not the system. If the dependency is truly down, every request
+retries, and three attempts triple its load exactly when it can least take it: the retry storm, the most common
+way one slow service takes a platform down. A budget caps retries globally: over the last ten seconds, retries
+may not exceed ten plus twenty percent of requests. A blip is still retried (budget available), an outage sees
+at most about 1.2x load (budget spent). The minimum keeps a low-traffic caller from being starved. The idea is
+from Finagle and gRPC; the implementation is a per-second counter pair, nothing more.
+
+### The circuit breaker: fail fast, probe later
+Even with a budget, a dead dependency costs a full timeout per call: sockets, memory and a waiting user, for an
+answer that will not come. After five consecutive failed calls the breaker opens and every call fails
+immediately, for ten seconds. Then it goes half-open and lets exactly one probe through; success closes it,
+failure re-opens it for another cooldown. The dependency gets quiet time to recover and a gentle test, instead
+of a wall of queued calls the moment it comes back. "Consecutive failures" is the simplest trip condition; a
+failure rate over a rolling window (resilience4j, Envoy outlier detection) is the refinement, and a Phase 7
+exercise. The breaker counts calls, not requests: with three attempts, two bad requests open it.
+
+### What is a failure, and what is an answer
+The breaker only counts what it is told, and the client is careful about what it tells. A timeout, a connection
+error, a 5xx and an unparseable body are failures: the dependency did not answer. A 404 is an answer ("no such
+thing") and is returned as null, never retried, never counted. Any other 4xx is also an answer, and a bad sign
+about *us*: the dependency is healthy and rejected our call, so it is logged at error as a contract bug, not
+retried, and not held against the breaker. Get this classification wrong in either direction and the breaker
+trips on healthy dependencies or stays closed on dead ones.
+
+### An open circuit must not fail readiness
+It is tempting to report "restaurant-service circuit open" as a failed readiness check. Do not. Readiness
+failing makes nginx stop sending menu-service any traffic, including cached menus and every owner's writes,
+because one upstream is down. That is how a partial outage becomes a total one, through the health checks
+themselves. The breaker's state is logged on every transition and exposed by `snapshot()` for a metrics page;
+readiness keeps asking only "can this instance serve *something*?".
 
 *(entries continue as we build)*

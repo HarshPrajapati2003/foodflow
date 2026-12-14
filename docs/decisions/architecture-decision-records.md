@@ -252,6 +252,31 @@ quietly; no id in the URL means no ownership bug is possible.
 rule is enforced by the cart, so a multi-restaurant order needs a product decision, not a code change. Carts
 share `maxmemory` with the caches until Phase 7 splits Redis instances.
 
+## ADR-026: One internal HTTP client: timeout, GET-only retries with jittered backoff, retry budget, circuit breaker
+
+**Context.** 4.3 and 4.4 each hand-wrote a `fetch` with a timeout. Every later service will call others too.
+A transient fault deserved a retry; a dead dependency must not be hammered or waited on.
+**Options.** Keep per-service copies vs one client in `@foodflow/common`; retry everything vs GET only; fixed
+vs exponential vs jittered backoff; per-request attempt cap only vs a global retry budget; no breaker vs
+consecutive-failure breaker vs rolling failure-rate breaker; report the breaker in readiness or not; a library
+(cockatiel, opossum) vs ~150 lines we understand.
+**Decision.** `InternalClient` in `@foodflow/common` (`get<T>(path, { requestId })`): per-attempt
+`AbortSignal.timeout`; up to `INTERNAL_CALL_MAX_ATTEMPTS` (3) attempts for GET only; backoff
+`random(0, min(1000, 50·2^(n-1)))` ms; a `RetryBudget` of 10 + 20 % of the last 10 s of requests; a
+`CircuitBreaker` that opens after `INTERNAL_BREAKER_FAILURE_THRESHOLD` (5) consecutive failed calls for
+`INTERNAL_BREAKER_COOLDOWN_MS` (10 s), then allows one probe. 404 → null; other 4xx → 503, not retried, not a
+failure, logged at error; 5xx/timeout/network/bad JSON → failure, retried, then 503. Breaker transitions are
+logged; the state is not a readiness check. Both existing lookups became thin adapters over the client. Seams
+(`fetch`, `sleep`, `random`, `now`) are injectable, so the behaviour is unit-tested without sockets.
+**Why.** Identical behaviour for every cross-service call, written once; retries fix blips without amplifying
+outages; the breaker turns waiting into failing fast and gives the dependency quiet time; readiness stays
+about this instance so one upstream outage cannot cascade through health checks. Hand-written over a library
+because the point of this phase is to understand the mechanisms; swapping in a library later is an adapter.
+**Consequences.** No POST client until Phase 5 defines idempotency keys. The breaker is per process, so each
+replica trips independently (fine; a shared breaker needs shared state and is not worth it). Consecutive-failure
+tripping can open on a short burst; a rate-based trip is a later refinement. Worst-case latency for a dead
+dependency before the breaker opens is attempts × timeout plus backoff, documented in the config comments.
+
 ## ADR-011: Transactional Outbox + idempotent consumers for at-least-once delivery
 
 **Context.** The dual-write problem: writing to PostgreSQL and publishing to Kafka cannot be made atomic directly.

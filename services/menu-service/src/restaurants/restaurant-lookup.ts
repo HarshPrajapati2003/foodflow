@@ -1,4 +1,4 @@
-import { ServiceUnavailableError } from "@foodflow/common";
+import type { InternalClient } from "@foodflow/common";
 
 export type RestaurantStatus = "DRAFT" | "ACTIVE" | "SUSPENDED";
 
@@ -15,37 +15,19 @@ export interface RestaurantLookup {
 }
 
 /**
- * The first service-to-service call in the platform. Rules that make it safe:
- *   - a TIMEOUT: a dependency that is slow is treated as down. Without one,
- *     every menu request would hang for as long as restaurant-service does,
- *     and the thread pool, the connection pool and the user all wait with it.
- *   - "I don't know" is not "no": a 5xx or a timeout becomes 503 for OUR
- *     caller, never a 404. A 404 would let a transient outage look like
- *     "this restaurant does not exist" and get cached as such.
- *   - the request id travels along, so one id in the logs tells the story
- *     across both services.
- * Retries and a circuit breaker arrive in Milestone 4.5; this is the minimum.
+ * Thin adapter: knows the path and the body shape of restaurant-service's
+ * internal endpoint, nothing else. Timeouts, retries, the retry budget and
+ * the circuit breaker live in @foodflow/common's InternalClient (4.5), so
+ * every service-to-service call in the platform behaves the same way.
  */
 export class HttpRestaurantLookup implements RestaurantLookup {
-  constructor(
-    private readonly baseUrl: string,
-    private readonly timeoutMs: number,
-  ) {}
+  constructor(private readonly client: InternalClient) {}
 
   async find(id: string, ctx: { requestId: string }): Promise<RestaurantSummary | null> {
-    const url = new URL(`/internal/restaurants/${encodeURIComponent(id)}`, this.baseUrl);
-    let res: Response;
-    try {
-      res = await fetch(url, {
-        headers: { accept: "application/json", "x-request-id": ctx.requestId },
-        signal: AbortSignal.timeout(this.timeoutMs),
-      });
-    } catch (err) {
-      throw new ServiceUnavailableError("restaurant-service", `restaurant-service unreachable: ${(err as Error).name}`);
-    }
-    if (res.status === 404) return null;
-    if (!res.ok) throw new ServiceUnavailableError("restaurant-service", `restaurant-service answered ${res.status}`);
-    const body = (await res.json()) as { data: { restaurant: RestaurantSummary } };
-    return body.data.restaurant;
+    const body = await this.client.get<{ data: { restaurant: RestaurantSummary } }>(
+      `/internal/restaurants/${encodeURIComponent(id)}`,
+      ctx,
+    );
+    return body?.data.restaurant ?? null;
   }
 }

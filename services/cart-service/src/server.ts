@@ -1,4 +1,5 @@
 import type { Server } from "node:http";
+import { InternalClient } from "@foodflow/common";
 import { createLogger } from "@foodflow/logger";
 import { createApp } from "./app.js";
 import { loadConfig } from "./config.js";
@@ -18,7 +19,16 @@ function main(): void {
   const app = createApp({
     logger,
     redis,
-    items: new HttpItemLookup(env.MENU_SERVICE_URL, env.INTERNAL_CALL_TIMEOUT_MS),
+    items: new HttpItemLookup(
+      new InternalClient({
+        dependency: "menu-service",
+        baseUrl: env.MENU_SERVICE_URL,
+        timeoutMs: env.INTERNAL_CALL_TIMEOUT_MS,
+        maxAttempts: env.INTERNAL_CALL_MAX_ATTEMPTS,
+        breaker: { failureThreshold: env.INTERNAL_BREAKER_FAILURE_THRESHOLD, cooldownMs: env.INTERNAL_BREAKER_COOLDOWN_MS },
+        logger,
+      }),
+    ),
     limits: { ttlSeconds: env.CART_TTL_SECONDS, maxLines: env.CART_MAX_LINES, maxQuantity: env.CART_MAX_QUANTITY },
     version: process.env["APP_VERSION"] ?? "dev",
     readinessChecks: {

@@ -50,10 +50,10 @@ flowchart LR
     RS --> PG
     MS --> PG
     MS -->|menu:&lt;id&gt; 60s| REDIS
-    MS -->|GET /internal/restaurants/:id<br/>2s timeout| RS
+    MS -->|GET /internal/restaurants/:id<br/>2s timeout ×3, budget, breaker| RS
     GW -->|/cart/*| CS["cart-service :4005<br/>no SQL; hash per user, Lua, TTL"]
     CS -->|cart:&lt;userId&gt; 7d sliding| REDIS
-    CS -->|GET /internal/items/:id<br/>2s timeout| MS
+    CS -->|GET /internal/items/:id<br/>2s timeout ×3, budget, breaker| MS
     GW -.->|GET jwks, cached| AUTH
     AUTH --> PG[(postgres:17<br/>auth_db · user_db · restaurant_db · menu_db)]
     AUTH -.->|secret file| KEY[/"/run/secrets/jwt_private_key"/]

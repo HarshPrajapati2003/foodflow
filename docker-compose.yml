@@ -148,6 +148,9 @@ services:
       MENU_CACHE_TTL_SECONDS: 60
       RESTAURANT_SERVICE_URL: http://restaurant-service:4003
       INTERNAL_CALL_TIMEOUT_MS: 2000
+      INTERNAL_CALL_MAX_ATTEMPTS: 3
+      INTERNAL_BREAKER_FAILURE_THRESHOLD: 5
+      INTERNAL_BREAKER_COOLDOWN_MS: 10000
     expose:
       - "4004"
     depends_on:
@@ -180,6 +183,9 @@ services:
       CART_MAX_QUANTITY: 20
       MENU_SERVICE_URL: http://menu-service:4004
       INTERNAL_CALL_TIMEOUT_MS: 2000
+      INTERNAL_CALL_MAX_ATTEMPTS: 3
+      INTERNAL_BREAKER_FAILURE_THRESHOLD: 5
+      INTERNAL_BREAKER_COOLDOWN_MS: 10000
     expose:
       - "4005"
     depends_on:

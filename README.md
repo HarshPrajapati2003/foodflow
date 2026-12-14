@@ -99,7 +99,10 @@ The menu-service (Phase 4.3, `:4004`) owns `menu_db`: categories and items (inte
 `/menus/:restaurantId`. Public menu reads are cache-aside in Redis (60 s TTL, `X-Cache: HIT|MISS`, every write
 deletes the key; Redis down = slower, not broken). "Is this your restaurant?" is asked of restaurant-service at
 `GET /internal/restaurants/:id`, a private-network endpoint with no gateway route, with a 2 s timeout and 503 on
-failure (never a false 404).
+failure (never a false 404). Since Phase 4.5 that call, and cart-service's item lookup, go through one
+`InternalClient` in `@foodflow/common`: GET-only retries with jittered backoff, a 20 % retry budget, and a
+circuit breaker (5 consecutive failures → fail fast for 10 s → one probe). Breaker state is logged, not a
+readiness check, so one upstream outage cannot cascade through health checks.
 The cart-service (Phase 4.4, `:4005`) has no PostgreSQL: each user's cart is one Redis hash with a sliding 7-day
 TTL, written by a Lua script that enforces one restaurant per cart and a line limit atomically. `PUT
 /cart/items/:itemId { quantity }` is idempotent (absolute quantity, 0 removes), snapshots name and price from

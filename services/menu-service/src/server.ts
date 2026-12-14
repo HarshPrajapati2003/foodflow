@@ -1,4 +1,5 @@
 import type { Server } from "node:http";
+import { InternalClient } from "@foodflow/common";
 import { createLogger } from "@foodflow/logger";
 import { createApp } from "./app.js";
 import { loadConfig } from "./config.js";
@@ -22,7 +23,16 @@ function main(): void {
     logger,
     db,
     cache: new RedisCache(redis, logger),
-    restaurants: new HttpRestaurantLookup(env.RESTAURANT_SERVICE_URL, env.INTERNAL_CALL_TIMEOUT_MS),
+    restaurants: new HttpRestaurantLookup(
+      new InternalClient({
+        dependency: "restaurant-service",
+        baseUrl: env.RESTAURANT_SERVICE_URL,
+        timeoutMs: env.INTERNAL_CALL_TIMEOUT_MS,
+        maxAttempts: env.INTERNAL_CALL_MAX_ATTEMPTS,
+        breaker: { failureThreshold: env.INTERNAL_BREAKER_FAILURE_THRESHOLD, cooldownMs: env.INTERNAL_BREAKER_COOLDOWN_MS },
+        logger,
+      }),
+    ),
     cacheOptions: { menuTtlSeconds: env.MENU_CACHE_TTL_SECONDS, restaurantTtlSeconds: 30 },
     version: process.env["APP_VERSION"] ?? "dev",
     readinessChecks: {

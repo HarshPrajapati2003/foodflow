@@ -16,3 +16,11 @@ export {
   type AuthenticatedUser,
   type Role,
 } from "./http/user-context.js";
+export { InternalClient, type InternalClientOptions, type CallContext } from "./http/internal-client.js";
+export {
+  CircuitBreaker,
+  type CircuitBreakerOptions,
+  type CircuitState,
+  type CircuitSnapshot,
+} from "./resilience/circuit-breaker.js";
+export { RetryBudget, type RetryBudgetOptions } from "./resilience/retry-budget.js";
