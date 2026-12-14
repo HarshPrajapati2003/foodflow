@@ -36,6 +36,7 @@ export function buildRoutes(
     | "RESTAURANT_SERVICE_URL"
     | "USER_SERVICE_URL"
     | "MENU_SERVICE_URL"
+    | "CART_SERVICE_URL"
     | "AUTH_RATE_LIMIT"
     | "AUTH_RATE_LIMIT_WINDOW_SECONDS"
   >,
@@ -100,6 +101,8 @@ export function buildRoutes(
       roles: ["RESTAURANT_OWNER"],
     },
     { prefix: "/menus", target: env.MENU_SERVICE_URL, auth: "optional" },
+    // The caller's own cart. No id in the path: the cart IS the token's sub.
+    { prefix: "/cart", target: env.CART_SERVICE_URL, auth: "required" },
     // NOTE: no "/internal" prefix anywhere. Service-to-service endpoints are
     // unreachable from outside by construction, not by an allow/deny rule.
   ];

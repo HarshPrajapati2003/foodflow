@@ -756,4 +756,53 @@ point cannot represent most decimal fractions, so a menu of floats sums to the w
 becomes a reconciliation ticket. Clients format for display; servers only ever add, compare and multiply whole
 numbers. The schema rejects a non-integer price with a 400 before it reaches the database.
 
+### Redis as a primary store changes the error handling (Milestone 4.4)
+Same client library, same fail-fast settings as the menu cache, opposite posture on failure. The cache swallowed
+Redis errors because a miss is harmless. The cart turns every Redis error into a 503, because "your cart was
+not saved" must never look like success and 503 tells the client to retry. Readiness lists Redis as required
+here, where menu-service only reported it. The durability settings in `redis.conf` (AOF with fsync every
+second) exist for this service: a crash loses at most a second of cart writes, not the minutes an RDB
+snapshot would.
+
+### One hash per cart, and why not one JSON string
+`cart:<userId>` is a hash: `restaurantId`, `currency`, `updatedAt`, then `q:<itemId>` for the quantity and
+`l:<itemId>` for the snapshot of name and price. A single JSON string would force read-modify-write on every
+change, and two tabs editing the same cart would overwrite each other. With a hash one line changes without
+touching the rest, `HGETALL` returns the whole cart in one round trip, and Redis stores small hashes in a
+compact listpack, cheaper than the JSON would be. The data structure is the design decision in a Redis-backed
+service; everything else follows from it.
+
+### Lua is the transaction
+"Set a line" is several commands with rules between them: one restaurant per cart, at most N lines, delete
+the key when the last line goes. Each rule is check-then-act, and two requests from the same user could
+interleave between the check and the act. Redis executes a script atomically on its single thread, so the
+whole operation happens or none of it does, and nothing else runs in between. The test fires six adds at a
+limit of three and exactly three succeed. ioredis' `defineCommand` loads the script once and calls it by
+hash, falling back to the full script if Redis restarted and forgot it. `MULTI`/`EXEC` would batch the
+commands but cannot branch on an intermediate result; Lua can.
+
+### The TTL is a business rule, and it slides
+"An idle cart is forgotten after a week" is implemented as `EXPIRE` on every write. Activity resets the
+clock; silence lets it run out. Nothing has to sweep abandoned carts, and the API can report `expiresAt`
+from the remaining TTL. Removing the last line deletes the key outright rather than leaving an empty hash
+to expire, so memory is returned immediately. Remember from the Redis memory discussion: the TTL is also the
+only per-user bound; the instance-wide `maxmemory` is shared by every key.
+
+### PUT an absolute quantity, never POST "add one"
+A mobile client that times out and retries a "set quantity to 2" ends with 2. A retried "add 1" ends with 3.
+Idempotent writes are what make retries safe, and retries are how unreliable networks work. The same idea
+returns in Phase 5 as idempotency keys on order creation, where the stakes are money rather than a cart line.
+
+### Snapshot at add time, re-validate at checkout
+The cart stores the name and price the user saw when they added the item, so the cart page shows what they
+expect even if the owner reprices a minute later. The snapshot is never trusted for payment: checkout (Phase
+5) re-reads every line from menu-service and reports differences. Reading and removing never call another
+service, so a menu-service outage cannot stop someone from viewing or emptying their cart; only adding
+needs the menu, and then it is a 503.
+
+### No id in the URL
+`/cart`, not `/carts/:id`. The cart is the token's `sub`, stamped by the gateway, and the URL has no place to
+name anyone else's. Authorisation by construction: there is no ownership check to write because there is no
+parameter to get wrong.
+
 *(entries continue as we build)*

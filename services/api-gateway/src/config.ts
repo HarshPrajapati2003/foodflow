@@ -16,6 +16,7 @@ export const envSchema = baseEnvSchema.extend({
   RESTAURANT_SERVICE_URL: z.url(),
   USER_SERVICE_URL: z.url(),
   MENU_SERVICE_URL: z.url(),
+  CART_SERVICE_URL: z.url(),
 
   /** How long to wait for an upstream before answering 504. Must be below nginx's proxy_read_timeout. */
   UPSTREAM_TIMEOUT_MS: z.coerce.number().int().min(100).max(120_000).default(30_000),

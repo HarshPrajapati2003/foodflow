@@ -6,6 +6,7 @@ const routes = buildRoutes({
   RESTAURANT_SERVICE_URL: "http://rest:4003",
   USER_SERVICE_URL: "http://user:4002",
     MENU_SERVICE_URL: "http://menu:4004",
+    CART_SERVICE_URL: "http://cart:4005",
   AUTH_RATE_LIMIT: 10,
   AUTH_RATE_LIMIT_WINDOW_SECONDS: 60,
 });
@@ -35,6 +36,7 @@ describe("matchRoute", () => {
     expect(matchRoute(routes, "GET", "/menus/7")).toMatchObject({ target: "http://menu:4004", auth: "optional" });
     expect(matchRoute(routes, "POST", "/menus/7/items")?.roles).toEqual(["RESTAURANT_OWNER"]);
     expect(matchRoute(routes, "GET", "/internal/restaurants/7")).toBeUndefined(); // never routed
+    expect(matchRoute(routes, "PUT", "/cart/items/7")).toMatchObject({ target: "http://cart:4005", auth: "required" });
   });
 
   it("gives credential endpoints their own sliding-window policy", () => {

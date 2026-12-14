@@ -159,6 +159,36 @@ services:
         condition: service_healthy
     networks: [foodflow]
 
+  # ---------------------------------------------------------------- Cart Service
+  # Per-user carts. No PostgreSQL: Redis is the PRIMARY store (AOF everysec in
+  # redis.conf), one hash per user with a sliding 7-day TTL. Item facts come
+  # from menu-service's /internal endpoint when a line is added.
+  cart-service:
+    build:
+      context: .
+      dockerfile: services/cart-service/Dockerfile
+    image: foodflow/cart-service:dev
+    container_name: foodflow-cart-service
+    environment:
+      NODE_ENV: production
+      SERVICE_NAME: cart-service
+      PORT: 4005
+      LOG_LEVEL: info
+      REDIS_URL: redis://redis:6379
+      CART_TTL_SECONDS: 604800
+      CART_MAX_LINES: 30
+      CART_MAX_QUANTITY: 20
+      MENU_SERVICE_URL: http://menu-service:4004
+      INTERNAL_CALL_TIMEOUT_MS: 2000
+    expose:
+      - "4005"
+    depends_on:
+      redis:
+        condition: service_healthy
+      menu-service:
+        condition: service_healthy
+    networks: [foodflow]
+
   # ---------------------------------------------------------------- User Service
   # Profiles and delivery addresses, keyed by the user id auth-service minted.
   # Owns user_db only; learns who the caller is from the gateway's identity headers.
@@ -233,6 +263,7 @@ services:
       RESTAURANT_SERVICE_URL: http://restaurant-service:4003
       USER_SERVICE_URL: http://user-service:4002
       MENU_SERVICE_URL: http://menu-service:4004
+      CART_SERVICE_URL: http://cart-service:4005
       # Below nginx's proxy_read_timeout (30s) so the gateway, not nginx, reports upstream timeouts.
       UPSTREAM_TIMEOUT_MS: 25000
       # Rate limits live in Redis so every gateway instance shares one count.
@@ -260,6 +291,8 @@ services:
       user-service:
         condition: service_healthy
       menu-service:
+        condition: service_healthy
+      cart-service:
         condition: service_healthy
     networks: [foodflow]
 

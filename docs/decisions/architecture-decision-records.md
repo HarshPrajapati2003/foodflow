@@ -229,6 +229,29 @@ simple; negative caching would turn transient errors into pinned "not found".
 60 s after a lost invalidation race. Menu reads depend on restaurant-service being reachable (a 503 when it is
 not) until Phase 6 replicates the summary locally. No retries or circuit breaker yet (Milestone 4.5).
 
+## ADR-025: Cart-service on Redis only: one hash per user, Lua for invariants, sliding TTL, idempotent PUT
+
+**Context.** ADR-005 decided carts live in Redis. 4.4 had to choose the data structure, how to keep "one
+restaurant per cart" and "at most N lines" correct under concurrent requests, how carts expire, what the cart
+stores about an item, and how the API addresses a cart.
+**Options.** JSON string per cart vs hash per cart vs a key per line; read-modify-write vs `WATCH`/`MULTI` vs
+Lua; expiry by sweeper vs TTL; store item ids only vs snapshot name and price; `/carts/:id` vs `/cart`;
+POST "add one" vs PUT absolute quantity; swallow Redis errors (as the cache does) vs surface them.
+**Decision.** Hash `cart:<userId>` with cart-level fields and `q:`/`l:` fields per item. One Lua script performs
+"set line": restaurant mismatch → 409 `CART_RESTAURANT_MISMATCH` (client clears explicitly), line limit → 422,
+quantity 0 removes the line, last removal deletes the key, every write `EXPIRE`s to `CART_TTL_SECONDS`
+(7 days). Snapshot of name, price and currency taken from menu-service's `GET /internal/items/:id` (bypasses the
+menu cache; 2 s timeout; 503 on failure; unavailable item → 422). Totals computed on read. `PUT
+/cart/items/:itemId { quantity }` is the only write shape; `DELETE /cart` clears. Redis errors become 503 and
+Redis is a required readiness check. Gateway: `/cart` requires any authenticated role.
+**Why.** A hash gives per-line updates and one-round-trip reads; Lua makes check-then-act atomic without client
+retries; a sliding TTL implements the business rule with no sweeper; idempotent PUT makes retries safe; snapshots
+make the cart page honest while checkout stays authoritative; the store must fail loudly where the cache fails
+quietly; no id in the URL means no ownership bug is possible.
+**Consequences.** A reprice after adding is not reflected until checkout re-validates. The single-restaurant
+rule is enforced by the cart, so a multi-restaurant order needs a product decision, not a code change. Carts
+share `maxmemory` with the caches until Phase 7 splits Redis instances.
+
 ## ADR-011: Transactional Outbox + idempotent consumers for at-least-once delivery
 
 **Context.** The dual-write problem: writing to PostgreSQL and publishing to Kafka cannot be made atomic directly.

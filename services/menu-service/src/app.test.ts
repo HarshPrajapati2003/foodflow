@@ -145,6 +145,18 @@ describe("categories and items", () => {
   });
 });
 
+describe("GET /internal/items/:id", () => {
+  it("returns the snapshot facts without identity, straight from the database, and 404 for unknown ids", async () => {
+    const cat = await category();
+    const created = await request(app).post(`/menus/${live}/items`).set(as(owner)).send({ categoryId: cat, name: "Dal", priceMinor: 9900 });
+    const id: string = created.body.data.item.id;
+    const res = await request(app).get(`/internal/items/${id}`);
+    expect(res.status).toBe(200);
+    expect(res.body.data.item).toEqual({ id, restaurantId: live, name: "Dal", priceMinor: 9900, currency: "INR", isAvailable: true });
+    expect((await request(app).get(`/internal/items/${ghost}`)).status).toBe(404);
+  });
+});
+
 describe("public menu with cache-aside", () => {
   it("MISS, then HIT, then MISS again after a write", async () => {
     const cat = await category();
