@@ -9,12 +9,12 @@ import { InternalClient, type InternalClientOptions } from "./internal-client.js
 type Step = number | { status: number; body?: unknown; text?: string } | "timeout" | "refused";
 
 function build(script: Step[], overrides: Partial<InternalClientOptions> = {}) {
-  const calls: Array<{ url: string; headers: Record<string, string> }> = [];
+  const calls: Array<{ url: string; method: string | undefined; headers: Record<string, string> }> = [];
   const delays: number[] = [];
   let t = 0;
   const fetchImpl: typeof fetch = (input, init) => {
     const headers = (init?.headers ?? {}) as Record<string, string>;
-    calls.push({ url: String(input), headers });
+    calls.push({ url: String(input), method: init?.method, headers });
     const step = script.shift();
     if (step === undefined) throw new Error("script exhausted");
     if (step === "refused") return Promise.reject(Object.assign(new Error("connect ECONNREFUSED"), { name: "FetchError" }));
@@ -22,6 +22,7 @@ function build(script: Step[], overrides: Partial<InternalClientOptions> = {}) {
       return new Promise((_, reject) => init?.signal?.addEventListener("abort", () => reject(init.signal?.reason)));
     }
     const s = typeof step === "number" ? { status: step } : step;
+    if (s.status === 204) return Promise.resolve(new Response(null, { status: 204 }));
     const text = s.text ?? (s.body === undefined ? "{}" : JSON.stringify(s.body));
     return Promise.resolve(new Response(text, { status: s.status, headers: { "content-type": "application/json" } }));
   };
@@ -121,6 +122,13 @@ describe("InternalClient", () => {
     await expect(client.get("/x", ctx)).rejects.toMatchObject({ message: "dep circuit is open" });
     expect(calls).toHaveLength(2);
     expect(client.breaker.state).toBe("open");
+  });
+
+  it("DELETE is sent as DELETE, retried like a GET, and a 204 resolves to null", async () => {
+    const { client, calls } = build([503, { status: 204, text: "" }]);
+    expect(await client.delete("/internal/carts/u1", ctx)).toBeNull();
+    expect(calls).toHaveLength(2);
+    expect(calls.every((c) => c.method === "DELETE")).toBe(true);
   });
 
   it("invalid JSON from a 200 is a failure of that attempt", async () => {

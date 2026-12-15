@@ -162,6 +162,46 @@ services:
         condition: service_healthy
     networks: [foodflow]
 
+  # ---------------------------------------------------------------- Order Service
+  # Checkout and the order state machine (Phase 5.1, synchronous). Reads the
+  # cart, snapshots the address, re-validates every line against the menu,
+  # commits the order, then clears the cart best-effort. All over /internal
+  # endpoints through the shared InternalClient (timeouts, retries, breaker).
+  order-service:
+    build:
+      context: .
+      dockerfile: services/order-service/Dockerfile
+    image: foodflow/order-service:dev
+    container_name: foodflow-order-service
+    environment:
+      NODE_ENV: production
+      SERVICE_NAME: order-service
+      PORT: 4006
+      LOG_LEVEL: info
+      DATABASE_URL: postgresql://order_svc:${SERVICE_DB_PASSWORD}@postgres:5432/order_db
+      CART_SERVICE_URL: http://cart-service:4005
+      USER_SERVICE_URL: http://user-service:4002
+      RESTAURANT_SERVICE_URL: http://restaurant-service:4003
+      MENU_SERVICE_URL: http://menu-service:4004
+      INTERNAL_CALL_TIMEOUT_MS: 2000
+      INTERNAL_CALL_MAX_ATTEMPTS: 3
+      INTERNAL_BREAKER_FAILURE_THRESHOLD: 5
+      INTERNAL_BREAKER_COOLDOWN_MS: 10000
+      DELIVERY_FEE_MINOR: 3000
+    expose:
+      - "4006"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      cart-service:
+        condition: service_healthy
+      user-service:
+        condition: service_healthy
+      restaurant-service:
+        condition: service_healthy
+      menu-service:
+        condition: service_healthy
+    networks: [foodflow]
   # ---------------------------------------------------------------- Migrations (job)
   # Not a long-running service: "docker compose run --rm migrate" applies every
   # service's Prisma migrations inside the compose network, then exits. The
@@ -178,6 +218,7 @@ services:
       USER_DATABASE_URL: postgresql://user_svc:${SERVICE_DB_PASSWORD}@postgres:5432/user_db
       RESTAURANT_DATABASE_URL: postgresql://restaurant_svc:${SERVICE_DB_PASSWORD}@postgres:5432/restaurant_db
       MENU_DATABASE_URL: postgresql://menu_svc:${SERVICE_DB_PASSWORD}@postgres:5432/menu_db
+      ORDER_DATABASE_URL: postgresql://order_svc:${SERVICE_DB_PASSWORD}@postgres:5432/order_db
     depends_on:
       postgres:
         condition: service_healthy
@@ -290,6 +331,7 @@ services:
       USER_SERVICE_URL: http://user-service:4002
       MENU_SERVICE_URL: http://menu-service:4004
       CART_SERVICE_URL: http://cart-service:4005
+      ORDER_SERVICE_URL: http://order-service:4006
       # Below nginx's proxy_read_timeout (30s) so the gateway, not nginx, reports upstream timeouts.
       UPSTREAM_TIMEOUT_MS: 25000
       # Rate limits live in Redis so every gateway instance shares one count.
@@ -319,6 +361,8 @@ services:
       menu-service:
         condition: service_healthy
       cart-service:
+        condition: service_healthy
+      order-service:
         condition: service_healthy
     networks: [foodflow]
 

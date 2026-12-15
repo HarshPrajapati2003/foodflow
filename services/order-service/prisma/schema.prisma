@@ -1,0 +1,92 @@
+// Order Service owns order_db: the order, its lines as they were priced at
+// checkout, the address as it was at checkout, and every status change.
+// Customer, restaurant, address and item ids point at other services' data
+// by id only: no cross-database foreign keys, ever. What the order NEEDS to
+// remember (names, prices, the address) is copied in, because the order is a
+// record of what happened, not a view of what the menu says today.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// The full lifecycle (docs/architecture/order-lifecycle.md). Phase 5.1 only
+// reaches CREATED and CANCELLED; payment (5.4) and the restaurant/delivery
+// transitions light up the rest. Declaring the whole enum now means those
+// milestones add behaviour, not schema.
+enum OrderStatus {
+  CREATED
+  PAYMENT_PENDING
+  PAID
+  PAYMENT_FAILED
+  ACCEPTED
+  REJECTED
+  PREPARING
+  READY_FOR_PICKUP
+  PARTNER_ASSIGNED
+  PICKED_UP
+  DELIVERED
+  CANCELLED
+  REFUND_PENDING
+  REFUNDED
+}
+
+model Order {
+  id               String      @id @default(uuid(7)) @db.Uuid
+  customerId       String      @map("customer_id") @db.Uuid
+  restaurantId     String      @map("restaurant_id") @db.Uuid
+  status           OrderStatus @default(CREATED)
+  currency         String      @db.Char(3)
+  subtotalMinor    Int         @map("subtotal_minor")
+  deliveryFeeMinor Int         @map("delivery_fee_minor")
+  totalMinor       Int         @map("total_minor")
+  // The delivery address as it was at checkout. JSON, not columns: the order
+  // never queries by street, and the shape belongs to user-service.
+  addressSnapshot  Json        @map("address_snapshot")
+  items            OrderItem[]
+  history          OrderStatusHistory[]
+  createdAt        DateTime    @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt        DateTime    @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  // "my orders", newest first: uuid v7 ids are time-ordered, so (customer_id, id) serves the keyset.
+  @@index([customerId, id])
+  // the restaurant's queue (5.5): open orders for one restaurant.
+  @@index([restaurantId, status])
+  @@map("orders")
+}
+
+model OrderItem {
+  id             String @id @default(uuid(7)) @db.Uuid
+  orderId        String @map("order_id") @db.Uuid
+  order          Order  @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  itemId         String @map("item_id") @db.Uuid // menu-service's id, for reference only
+  name           String @db.VarChar(80)
+  priceMinor     Int    @map("price_minor")    // price at checkout, validated against the menu
+  quantity       Int
+  lineTotalMinor Int    @map("line_total_minor")
+
+  @@index([orderId])
+  @@map("order_items")
+}
+
+// Append-only. Who moved the order, from what, to what, and why. The audit
+// trail for disputes ("the restaurant rejected it at 19:04") and the raw
+// material for Phase 10's metrics (time in each state).
+model OrderStatusHistory {
+  id        String       @id @default(uuid(7)) @db.Uuid
+  orderId   String       @map("order_id") @db.Uuid
+  order     Order        @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  from      OrderStatus?
+  to        OrderStatus
+  reason    String?      @db.VarChar(200)
+  actorId   String?      @map("actor_id") @db.Uuid
+  actorRole String?      @map("actor_role") @db.VarChar(20)
+  at        DateTime     @default(now()) @db.Timestamptz(3)
+
+  @@index([orderId, at])
+  @@map("order_status_history")
+}

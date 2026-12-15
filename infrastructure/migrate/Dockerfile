@@ -25,6 +25,8 @@ COPY services/restaurant-service/prisma.config.ts services/restaurant-service/
 COPY services/restaurant-service/prisma           services/restaurant-service/prisma
 COPY services/menu-service/prisma.config.ts       services/menu-service/
 COPY services/menu-service/prisma                 services/menu-service/prisma
+COPY services/order-service/prisma.config.ts      services/order-service/
+COPY services/order-service/prisma                services/order-service/prisma
 COPY infrastructure/migrate/run.sh ./run.sh
 RUN addgroup -S app && adduser -S app -G app && chown -R app:app /migrate
 USER app

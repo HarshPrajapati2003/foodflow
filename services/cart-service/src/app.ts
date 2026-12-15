@@ -13,6 +13,7 @@ import type { Redis } from "ioredis";
 import { CartRepository, type CartLimits } from "./cart/cart-repository.js";
 import { cartRouter } from "./cart/cart-router.js";
 import { CartService } from "./cart/cart-service.js";
+import { internalRouter } from "./internal/internal-router.js";
 import type { ItemLookup } from "./menu/item-lookup.js";
 
 export interface AppDeps {
@@ -46,6 +47,8 @@ export function createApp(deps: AppDeps): Express {
 
   const service = new CartService(new CartRepository(deps.redis, deps.limits), deps.items);
   app.use("/cart", cartRouter(service, deps.limits.maxQuantity));
+  // Private-network only (no gateway route for "/internal"): checkout reads and clears a cart here.
+  app.use("/internal", internalRouter(service));
 
   app.use(notFoundHandler());
   app.use(errorHandler(deps.logger));

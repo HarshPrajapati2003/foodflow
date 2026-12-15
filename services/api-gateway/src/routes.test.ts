@@ -7,6 +7,7 @@ const routes = buildRoutes({
   USER_SERVICE_URL: "http://user:4002",
     MENU_SERVICE_URL: "http://menu:4004",
     CART_SERVICE_URL: "http://cart:4005",
+    ORDER_SERVICE_URL: "http://order:4006",
   AUTH_RATE_LIMIT: 10,
   AUTH_RATE_LIMIT_WINDOW_SECONDS: 60,
 });
@@ -47,6 +48,6 @@ describe("matchRoute", () => {
   it("returns undefined for anything not in the table", () => {
     expect(matchRoute(routes, "GET", "/")).toBeUndefined();
     expect(matchRoute(routes, "GET", "/health/live")).toBeUndefined();
-    expect(matchRoute(routes, "POST", "/orders")).toBeUndefined();
+    expect(matchRoute(routes, "POST", "/payments")).toBeUndefined();
   });
 });

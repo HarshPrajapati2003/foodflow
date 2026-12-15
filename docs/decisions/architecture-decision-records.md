@@ -301,6 +301,32 @@ every invariant and cross-database ownership rule intact.
 The migrator image must be rebuilt when a migration is added (compose does this on `run` when the context
 changed). Service roles still have DDL rights until Phase 11 separates a migration role from a runtime role.
 
+## ADR-028: Order-service checkout: menu as price authority, snapshots, single-transaction aggregate, table-driven state machine
+
+**Context.** 5.1 turns a cart into an order, synchronously (Kafka arrives in Phase 6). It had to decide where
+prices come from, what the order stores, how it is written, and how status changes are governed.
+**Options.** Trust cart prices vs re-validate against menu-service; reject on price change vs silently use the
+new price; store item/address ids vs snapshots; one transaction vs several writes; clear the cart inside
+checkout's failure path vs best effort; ifs in the service vs a transition table; DELETE /orders/:id vs POST
+/orders/:id/cancel; order-service calling `/cart` with a borrowed identity header vs a dedicated internal
+endpoint.
+**Decision.** `POST /orders { addressId }` (CUSTOMER only): read `GET /internal/carts/:userId`, snapshot
+`GET /internal/users/:userId/addresses/:id`, require the restaurant ACTIVE via restaurant-service, re-fetch
+every line from `GET /internal/items/:id` (422 for missing/unavailable/foreign/currency mismatch, 409
+`PRICE_CHANGED` with per-line details), compute totals with a flat `DELIVERY_FEE_MINOR`, write order + lines +
+first history row in one transaction, then `DELETE /internal/carts/:userId` best effort. Reads are
+ownership-scoped (admin excepted); `GET /orders` is keyset by uuid v7 id descending. `POST /orders/:id/cancel`
+is read-decide-CAS with a history row, governed by one transition table covering the whole lifecycle with the
+actor allowed for each edge. One `InternalClient` per upstream. New internal endpoints on cart-service and
+user-service; gateway prefix `/orders` (auth required).
+**Why.** Money correctness: the menu is the only price authority and the client supplies none. History: an
+order must describe the past when the menu and address book have moved on. Atomicity where it is possible,
+honesty where it is not. A table makes the lifecycle reviewable and testable as a graph. Per-upstream clients
+keep one dead dependency from tripping the breaker to a healthy one.
+**Consequences.** Checkout fans out four internal calls (latency adds up; items are validated in parallel).
+No idempotency yet: a retried POST creates two orders (5.2). No `version` column yet: CAS on status alone
+(5.3). Restaurant owners cannot see their orders yet (5.5). 404 from cart-service is treated as an empty cart.
+
 ## ADR-011: Transactional Outbox + idempotent consumers for at-least-once delivery
 
 **Context.** The dual-write problem: writing to PostgreSQL and publishing to Kafka cannot be made atomic directly.

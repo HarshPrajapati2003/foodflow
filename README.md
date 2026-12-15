@@ -39,7 +39,7 @@ foodflow/
     restaurant-service/          Restaurants, ownership, lifecycle status, public browsing
     menu-service/                Categories, items, availability, cache-aside menu reads
     cart-service/                Carts in Redis (hash per user, Lua invariants, sliding TTL)
-    order-service/               Order lifecycle, saga state, outbox
+    order-service/               Checkout, order state machine, status history (saga + outbox from Phase 6)
     payment-service/             Mock PSP integration, idempotent charges, refunds
     delivery-service/            Partner assignment, location tracking
     notification-service/        Email / simulated push, notification log (MongoDB)
@@ -80,14 +80,14 @@ pnpm seed:demo                     # demo owner + two published restaurants with
 
 | What | Where |
 |---|---|
-| Public entry point (nginx → api-gateway) | http://localhost:8000 (try `/restaurants`, `/auth/register`, `/auth/login`, `/auth/me` with a Bearer token, `/.well-known/jwks.json`, `/users/me`, `/users/me/addresses`, `/restaurants?city=Pune`, `/restaurants/mine`, `PATCH /restaurants/:id/status`, `/menus/:restaurantId` (watch `X-Cache`), `PUT /cart/items/:itemId`, `/cart`, `/nginx/health`) |
+| Public entry point (nginx → api-gateway) | http://localhost:8000 (try `/restaurants`, `/auth/register`, `/auth/login`, `/auth/me` with a Bearer token, `/.well-known/jwks.json`, `/users/me`, `/users/me/addresses`, `/restaurants?city=Pune`, `/restaurants/mine`, `PATCH /restaurants/:id/status`, `/menus/:restaurantId` (watch `X-Cache`), `PUT /cart/items/:itemId`, `/cart`, `POST /orders { addressId }`, `/orders`, `POST /orders/:id/cancel`, `/nginx/health`) |
 | Kafka UI | http://localhost:8080 |
 | PostgreSQL / Redis / Kafka from the host | localhost:5433 / localhost:6379 / localhost:29092 |
 | Services | **not** published to the host; reachable only through nginx → api-gateway |
 
 Request path: `nginx :8000` → `api-gateway :4000` (verifies the JWT against auth-service's JWKS, stamps
 `x-user-id` / `x-user-role`, routes by path prefix) → `auth-service :4001`, `user-service :4002`,
-`restaurant-service :4003`, `menu-service :4004` or `cart-service :4005`. The user-service (Phase 4.1) owns profiles and delivery addresses under `/users/me`;
+`restaurant-service :4003`, `menu-service :4004`, `cart-service :4005` or `order-service :4006`. The user-service (Phase 4.1) owns profiles and delivery addresses under `/users/me`;
 the profile row is created lazily on first touch and keyed by the id auth-service minted, with no cross-database
 foreign key. Ownership is in every WHERE clause (another user's address is a 404), per-user invariants (max
 addresses, one default) run under a row lock on the profile, and `GET /users/:id` is ADMIN-only.
@@ -107,6 +107,11 @@ The cart-service (Phase 4.4, `:4005`) has no PostgreSQL: each user's cart is one
 TTL, written by a Lua script that enforces one restaurant per cart and a line limit atomically. `PUT
 /cart/items/:itemId { quantity }` is idempotent (absolute quantity, 0 removes), snapshots name and price from
 menu-service's internal item endpoint, and refuses sold-out items. Redis errors are 503s here, not misses.
+The order-service (Phase 5.1, `:4006`) owns `order_db`: `POST /orders { addressId }` reads the cart, snapshots the
+address from user-service, requires the restaurant to be ACTIVE, re-validates every line against menu-service (sold out
+→ 422, repriced → 409 with details), and writes order, lines and the first status-history row in one transaction, then
+clears the cart best effort. The full lifecycle is one transition table (who may move an order from which state to
+which); 5.1 uses CREATED and customer cancel (compare-and-set + history row). Synchronous for now; Kafka is Phase 6.
 Schema changes (Phase 4.6) are forward-only Prisma migrations committed next to the code, applied by a job
 (`docker compose run --rm migrate`, image in [infrastructure/migrate/](infrastructure/migrate/)) before the
 new version starts, and checked for drift with `pnpm db:check`; see ADR-027 for the expand/contract rules.

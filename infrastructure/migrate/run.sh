@@ -8,7 +8,7 @@ cmd="${1:-deploy}"
 case "$cmd" in deploy|status) ;; *) echo "usage: run.sh [deploy|status]" >&2; exit 64 ;; esac
 
 failed=0
-for svc in auth user restaurant menu; do
+for svc in auth user restaurant menu order; do
   var="$(printf '%s' "$svc" | tr '[:lower:]' '[:upper:]')_DATABASE_URL"
   eval "url=\${$var:-}"
   if [ -z "$url" ]; then

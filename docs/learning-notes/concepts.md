@@ -228,6 +228,7 @@ Service keep-alive timeout (65 s) is longer than the proxy idle timeout for exac
 `GATEWAY_TIMEOUT` after `proxy_connect_timeout 2s`; after `docker compose start` the next request was 200 with no
 nginx restart. Trade-off: nginx resolves `restaurant-service` once at startup, so compose gates nginx on the
 service being healthy. In Kubernetes an Ingress controller re-resolves dynamically; the config shape stays.
+(Revisited in 5.1: the upstream now uses `resolve`, so nginx follows a recreated container without a restart.)
 
 ### Timeouts are a security feature
 `client_body_timeout` / `client_header_timeout` (10 s) cut off slow senders (slowloris). `client_max_body_size 1m`
@@ -906,5 +907,61 @@ could not know an owner id without reaching across databases, which no service m
 rule, ownership check, state transition and cache invalidation runs exactly as for a real client, so the
 seed can never create a state the API could not. It is also re-runnable: existing accounts are logged into,
 existing restaurants reused. Slower than SQL, and that is the point.
+
+## Phase 5: Order Management
+
+### The cart is a hint, the menu is the authority (Milestone 5.1)
+Checkout reads the cart (what the customer saw), then asks menu-service for every line again (what it costs
+now). A sold-out item is a 422, a changed price is a 409 that lists each difference, a draft or suspended
+restaurant is a 422. Nothing is silently corrected: the customer who added a 249 dal is not charged 329 because
+the owner repriced it in between. Prices in the order come from the menu's answer, not the cart's, so even a
+tampered cart cannot name its own price. The only client input is an address id; everything else is derived.
+
+### An order is a record, not a view
+The order copies in item names, prices, quantities and the delivery address. Not for speed: for truth. Next
+month the item may be renamed, repriced or deleted, and the customer may edit the address; the order must
+still say what was bought, for how much, and where it went. Foreign keys across services are impossible anyway
+(different databases), but the deeper reason is that an order is a historical fact and the menu is a mutable
+present. The address is a JSON column because the order never queries by street and the shape belongs to
+user-service.
+
+### One transaction for the aggregate
+Order, lines and the first history row are written in one database transaction. An order without lines, or
+lines without an order, must be impossible to observe, even for a millisecond, even if the process dies
+between inserts. Phase 6 adds the outbox row to this same transaction; that is the whole trick of the outbox
+pattern, and the reason the repository already has one method that does "everything about creating an order".
+
+### What cannot be in the transaction is best effort
+Clearing the cart lives in Redis, in another service. It cannot join the order's transaction, so it runs after
+commit and its failure is logged, not propagated. The customer has an order and a stale cart that expires on
+its own: annoying, not wrong. The alternative, failing the checkout because a courtesy failed, would throw away
+a committed order. The rule: decide what the transaction must guarantee, and treat everything outside it as
+something that may need a retry or a human.
+
+### The state machine is a table, and it already knows the future
+Every transition the lifecycle document draws is declared now, with who may cause it: customers cancel early,
+owners accept and prepare, SYSTEM (events, jobs) moves money and delivery states. Only two edges are used in
+5.1; the rest are rules waiting for callers. A test proves the graph's shape: three terminal states, every
+state reaches one, no self loops. A transition is read-decide-compare-and-set, as in 4.2, and every move
+appends a history row in the same transaction, so audit and state can never disagree.
+
+### An internal endpoint names the user; a public one never does
+`/cart` has no user id because the cart is the token's `sub`. `/internal/carts/:userId` names the user
+because order-service is calling on the customer's behalf, and the gateway's identity headers belong to the
+end user's request, not to a service forwarding its own judgement. The trust boundary stays explicit:
+internal endpoints trust the private network, public ones trust the gateway, and no service ever borrows
+another's identity header to get through a public route.
+
+### A cached IP is a cached decision (nginx must follow Docker DNS)
+Rebuilding the gateway image recreated its container with a new IP. nginx had resolved `api-gateway` once
+at startup and kept the old address, so every request through port 8000 was a 502 with `connect() failed
+(111: Connection refused)` in the nginx error log, while the gateway itself was healthy and idle. Nothing in
+FoodFlow was broken; the proxy was simply holding a stale fact. Fix in `infrastructure/nginx/nginx.conf`:
+`resolver 127.0.0.11 valid=10s` (Docker's embedded DNS), a shared-memory `zone` on the upstream, and the
+`resolve` parameter on the `server` line (open source nginx 1.27.3+). Verified by parking a throwaway
+container on the old IP, starting the gateway on a new one, and watching the access log switch upstream
+addresses within one TTL with no nginx restart. The general rule: any address a process learns at startup
+is a cache, and a cache without a TTL is a future outage. The JWKS cache (3.4) and the restaurant summary
+cache (4.3) follow the same rule for the same reason.
 
 *(entries continue as we build)*

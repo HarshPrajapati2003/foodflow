@@ -113,3 +113,20 @@ describe("/cart", () => {
     expect(add.body.error.code).toBe("SERVICE_UNAVAILABLE");
   });
 });
+
+describe("/internal/carts/:userId (checkout)", () => {
+  it("reads and clears a named user's cart without identity headers; wrong id shape is a 400", async () => {
+    await request(app).put(`/cart/items/${dal}`).set(as(alice)).send({ quantity: 2 });
+
+    const read = await request(app).get(`/internal/carts/${alice}`);
+    expect(read.status).toBe(200);
+    expect(read.body.data.cart).toMatchObject({ restaurantId: r1, lineCount: 1, subtotalMinor: 19800 });
+    expect(read.headers["cache-control"]).toBe("no-store");
+
+    expect((await request(app).delete(`/internal/carts/${alice}`)).status).toBe(204);
+    expect((await request(app).delete(`/internal/carts/${alice}`)).status).toBe(204); // idempotent
+    expect((await request(app).get("/cart").set(as(alice))).body.data.cart.lineCount).toBe(0);
+
+    expect((await request(app).get("/internal/carts/not-a-uuid")).status).toBe(400);
+  });
+});

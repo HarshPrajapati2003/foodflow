@@ -129,3 +129,18 @@ describe("GET /users/:id (admin)", () => {
     expect(missing.body.error.code).toBe("PROFILE_NOT_FOUND");
   });
 });
+
+describe("GET /internal/users/:userId/addresses/:id (checkout)", () => {
+  it("returns the address only for its owner, 404 otherwise, with no identity headers needed", async () => {
+    const created = await request(app).post("/users/me/addresses").set(as(alice)).send(address);
+    const id: string = created.body.data.address.id;
+
+    const mine = await request(app).get(`/internal/users/${alice}/addresses/${id}`);
+    expect(mine.status).toBe(200);
+    expect(mine.body.data.address).toMatchObject({ id, userId: alice, city: "Pune" });
+
+    const notMine = await request(app).get(`/internal/users/${bob}/addresses/${id}`);
+    expect(notMine.status).toBe(404);
+    expect(notMine.body.error.code).toBe("ADDRESS_NOT_FOUND");
+  });
+});

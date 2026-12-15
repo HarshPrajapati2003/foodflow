@@ -54,9 +54,15 @@ flowchart LR
     GW -->|/cart/*| CS["cart-service :4005<br/>no SQL; hash per user, Lua, TTL"]
     CS -->|cart:&lt;userId&gt; 7d sliding| REDIS
     CS -->|GET /internal/items/:id<br/>2s timeout ×3, budget, breaker| MS
+    GW -->|/orders/*| OS["order-service :4006<br/>checkout, state machine, history"]
+    OS --> PG
+    OS -->|GET+DELETE /internal/carts/:userId| CS
+    OS -->|GET /internal/users/:id/addresses/:id| US
+    OS -->|GET /internal/restaurants/:id| RS
+    OS -->|GET /internal/items/:id| MS
     MIG["migrate job (profile tools)<br/>prisma migrate deploy ×4"] -.->|on demand, before a release| PG
     GW -.->|GET jwks, cached| AUTH
-    AUTH --> PG[(postgres:17<br/>auth_db · user_db · restaurant_db · menu_db)]
+    AUTH --> PG[(postgres:17<br/>auth_db · user_db · restaurant_db · menu_db · order_db)]
     AUTH -.->|secret file| KEY[/"/run/secrets/jwt_private_key"/]
     RS -.->|Phase 7| REDIS[(redis:7 AOF everysec<br/>cache + cart store)]
     RS -.->|Phase 6| KAFKA[(kafka 3.9 KRaft)]

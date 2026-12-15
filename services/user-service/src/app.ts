@@ -10,6 +10,7 @@ import {
   type HealthCheck,
 } from "@foodflow/common";
 import type { Db } from "./db.js";
+import { internalRouter } from "./internal/internal-router.js";
 import { AddressRepository } from "./profiles/address-repository.js";
 import { ProfileRepository } from "./profiles/profile-repository.js";
 import { profileRouter } from "./profiles/profile-router.js";
@@ -48,6 +49,8 @@ export function createApp(deps: AppDeps): Express {
   const profiles = new ProfileRepository(deps.db);
   const addresses = new AddressRepository(deps.db, deps.maxAddressesPerUser);
   app.use("/users", profileRouter(new ProfileService(profiles, addresses)));
+  // Private-network only (no gateway route for "/internal"): checkout snapshots an address here.
+  app.use("/internal", internalRouter(deps.db));
 
   app.use(notFoundHandler());
   app.use(errorHandler(deps.logger));

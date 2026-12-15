@@ -12,10 +12,10 @@ import { RetryBudget } from "../resilience/retry-budget.js";
  * and a dead dependency must not be hammered. So the client owns four rules:
  *
  *   1. A TIMEOUT per attempt. Slow is down. (Unchanged from 4.3.)
- *   2. RETRIES with exponential backoff and full jitter, for GET only: GET is
- *      idempotent, so repeating it cannot create a second order or charge a
- *      card twice. A POST client arrives with the idempotency-key convention
- *      in Phase 5, not before.
+ *   2. RETRIES with exponential backoff and full jitter, for GET and DELETE
+ *      only: both are idempotent, so repeating one cannot create a second
+ *      order or charge a card twice. POST arrives with an idempotency-key
+ *      convention (Phase 5.2), never as a blind retry.
  *   3. A RETRY BUDGET: retries are capped as a fraction of recent traffic, so a
  *      dead dependency sees at most ~1.2x load instead of 3x (see retry-budget.ts).
  *   4. A CIRCUIT BREAKER: after N consecutive failures the client fails fast
@@ -111,7 +111,16 @@ export class InternalClient {
   }
 
   /** GET `path` (relative to baseUrl). Resolves to the parsed body, or null on 404. */
-  async get<T>(path: string, ctx: CallContext): Promise<T | null> {
+  get<T>(path: string, ctx: CallContext): Promise<T | null> {
+    return this.request<T>("GET", path, ctx);
+  }
+
+  /** DELETE `path`. Idempotent by contract, so retried like a GET. Resolves to the body, or null on 404/204. */
+  delete<T = unknown>(path: string, ctx: CallContext): Promise<T | null> {
+    return this.request<T>("DELETE", path, ctx);
+  }
+
+  private async request<T>(method: "GET" | "DELETE", path: string, ctx: CallContext): Promise<T | null> {
     const dep = this.opts.dependency;
     const url = new URL(path, this.opts.baseUrl);
     this.budget.recordRequest();
@@ -122,7 +131,7 @@ export class InternalClient {
         throw new ServiceUnavailableError(dep, `${dep} circuit is open`);
       }
 
-      const outcome = await this.attempt<T>(url, ctx);
+      const outcome = await this.attempt<T>(method, url, ctx);
 
       switch (outcome.kind) {
         case "ok":
@@ -156,11 +165,11 @@ export class InternalClient {
     }
   }
 
-  private async attempt<T>(url: URL, ctx: CallContext): Promise<Outcome<T>> {
+  private async attempt<T>(method: "GET" | "DELETE", url: URL, ctx: CallContext): Promise<Outcome<T>> {
     let res: Response;
     try {
       res = await this.fetchImpl(url, {
-        method: "GET",
+        method,
         headers: { accept: "application/json", "x-request-id": ctx.requestId, "user-agent": "foodflow-internal-client" },
         signal: AbortSignal.timeout(this.opts.timeoutMs),
       });
@@ -171,6 +180,7 @@ export class InternalClient {
     if (res.status === 404) return { kind: "not-found" };
     if (res.status >= 500) return { kind: "failure", reason: `answered ${res.status}` };
     if (res.status >= 400) return { kind: "client-error", status: res.status };
+    if (res.status === 204) return { kind: "not-found" }; // no body: resolves to null, counts as success
     try {
       return { kind: "ok", body: (await res.json()) as T };
     } catch {
