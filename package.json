@@ -17,7 +17,12 @@
     "dev": "pnpm -r --parallel run dev",
     "infra:up": "docker compose up -d",
     "infra:down": "docker compose down",
-    "infra:logs": "docker compose logs -f"
+    "infra:logs": "docker compose logs -f",
+    "db:migrate:deploy": "pnpm -r --workspace-concurrency=1 run db:migrate:deploy",
+    "db:migrate:test": "pnpm -r --workspace-concurrency=1 run db:migrate:test",
+    "db:migrate:status": "pnpm -r --workspace-concurrency=1 run db:migrate:status",
+    "db:check": "pnpm -r --workspace-concurrency=1 run db:check",
+    "seed:demo": "node scripts/seed-demo.mjs"
   },
   "devDependencies": {
     "@types/node": "26.6.11",

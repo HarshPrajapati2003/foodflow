@@ -23,6 +23,7 @@ docs
 scripts
 !scripts/docker
 infrastructure
+!infrastructure/migrate
 apps
 **/*.md
 **/*.test.ts

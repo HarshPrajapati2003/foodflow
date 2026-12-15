@@ -54,6 +54,7 @@ flowchart LR
     GW -->|/cart/*| CS["cart-service :4005<br/>no SQL; hash per user, Lua, TTL"]
     CS -->|cart:&lt;userId&gt; 7d sliding| REDIS
     CS -->|GET /internal/items/:id<br/>2s timeout ×3, budget, breaker| MS
+    MIG["migrate job (profile tools)<br/>prisma migrate deploy ×4"] -.->|on demand, before a release| PG
     GW -.->|GET jwks, cached| AUTH
     AUTH --> PG[(postgres:17<br/>auth_db · user_db · restaurant_db · menu_db)]
     AUTH -.->|secret file| KEY[/"/run/secrets/jwt_private_key"/]

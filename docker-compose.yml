@@ -162,6 +162,26 @@ services:
         condition: service_healthy
     networks: [foodflow]
 
+  # ---------------------------------------------------------------- Migrations (job)
+  # Not a long-running service: "docker compose run --rm migrate" applies every
+  # service's Prisma migrations inside the compose network, then exits. The
+  # "tools" profile keeps it out of "docker compose up". Never run on app boot.
+  migrate:
+    build:
+      context: .
+      dockerfile: infrastructure/migrate/Dockerfile
+    image: foodflow/migrate:dev
+    container_name: foodflow-migrate
+    profiles: ["tools"]
+    environment:
+      AUTH_DATABASE_URL: postgresql://auth_svc:${SERVICE_DB_PASSWORD}@postgres:5432/auth_db
+      USER_DATABASE_URL: postgresql://user_svc:${SERVICE_DB_PASSWORD}@postgres:5432/user_db
+      RESTAURANT_DATABASE_URL: postgresql://restaurant_svc:${SERVICE_DB_PASSWORD}@postgres:5432/restaurant_db
+      MENU_DATABASE_URL: postgresql://menu_svc:${SERVICE_DB_PASSWORD}@postgres:5432/menu_db
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [foodflow]
   # ---------------------------------------------------------------- Cart Service
   # Per-user carts. No PostgreSQL: Redis is the PRIMARY store (AOF everysec in
   # redis.conf), one hash per user with a sliding 7-day TTL. Item facts come

@@ -277,6 +277,30 @@ replica trips independently (fine; a shared breaker needs shared state and is no
 tripping can open on a short burst; a rate-based trip is a later refinement. Worst-case latency for a dead
 dependency before the breaker opens is attempts × timeout plus backoff, documented in the config comments.
 
+## ADR-027: Migration discipline: forward-only Prisma migrations, applied by a job, expand/contract, drift checked
+
+**Context.** Four services own PostgreSQL schemas (more coming). Until 4.6 each was migrated by hand from the
+host with four separate commands, nothing checked that `schema.prisma` and the migrations folder agreed, and
+there was no way to migrate inside the compose network.
+**Options.** Migrate on service boot vs a separate job; service images carrying the Prisma CLI vs a dedicated
+migrator image; `db push` vs migration files; down migrations vs forward-only; drift via shadow database vs
+via the live database; SQL seeds vs seeding through the API.
+**Decision.** Migrations are forward-only files committed with the code and immutable once merged. They are
+applied by a job, never on boot: `infrastructure/migrate/` builds a small image (Prisma CLI + each service's
+`prisma/` folder and config) and `docker compose run --rm migrate [deploy|status]` runs every database in
+turn (profile `tools`, so `up` never starts it). From the host, `pnpm db:migrate:deploy` / `db:migrate:test`
+/ `db:migrate:status` fan out over the services. `pnpm db:check` = `migrate status` plus
+`migrate diff --from-config-datasource --to-schema --exit-code` per service, exit 2 on drift, for CI (Phase 11).
+Schema changes follow expand/contract (add nullable → dual-write/backfill → contract later). Demo data is created
+through the API by `pnpm seed:demo`, idempotently.
+**Why.** One process, once per release, before the new version starts: no replica races, no CLI in runtime
+images, a path to DDL-free service roles. Forward-only because production data cannot be un-happened. Live
+database diffing needs no shadow database and tests the database that will be deployed to. API seeding keeps
+every invariant and cross-database ownership rule intact.
+**Consequences.** A rename is three releases. `db:check` needs a reachable database (CI will start Postgres).
+The migrator image must be rebuilt when a migration is added (compose does this on `run` when the context
+changed). Service roles still have DDL rights until Phase 11 separates a migration role from a runtime role.
+
 ## ADR-011: Transactional Outbox + idempotent consumers for at-least-once delivery
 
 **Context.** The dual-write problem: writing to PostgreSQL and publishing to Kafka cannot be made atomic directly.

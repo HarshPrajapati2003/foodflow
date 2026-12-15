@@ -72,10 +72,10 @@ Copy-Item .env.example .env        # once; dev placeholders only
 pnpm install
 pnpm --filter @foodflow/auth-service keys:generate   # once; RS256 signing key (git-ignored)
 pnpm infra:up                      # docker compose up -d --build
-pnpm --filter @foodflow/auth-service db:migrate:deploy   # once per schema change; never on container boot
-pnpm --filter @foodflow/user-service db:migrate:deploy
-pnpm --filter @foodflow/restaurant-service db:migrate:deploy
-pnpm --filter @foodflow/menu-service db:migrate:deploy
+pnpm db:migrate:deploy             # all four Prisma services from the host; once per schema change, never on container boot
+docker compose run --rm migrate    # the same, as a one-shot job inside the compose network (no host .env needed)
+pnpm db:check                      # drift check: pending migrations, or schema.prisma edited without a migration
+pnpm seed:demo                     # demo owner + two published restaurants with menus, created through nginx
 ```
 
 | What | Where |
@@ -107,6 +107,9 @@ The cart-service (Phase 4.4, `:4005`) has no PostgreSQL: each user's cart is one
 TTL, written by a Lua script that enforces one restaurant per cart and a line limit atomically. `PUT
 /cart/items/:itemId { quantity }` is idempotent (absolute quantity, 0 removes), snapshots name and price from
 menu-service's internal item endpoint, and refuses sold-out items. Redis errors are 503s here, not misses.
+Schema changes (Phase 4.6) are forward-only Prisma migrations committed next to the code, applied by a job
+(`docker compose run --rm migrate`, image in [infrastructure/migrate/](infrastructure/migrate/)) before the
+new version starts, and checked for drift with `pnpm db:check`; see ADR-027 for the expand/contract rules.
 The route table lives in [services/api-gateway/src/routes.ts](services/api-gateway/src/routes.ts): each prefix
 declares an auth mode (`public` / `optional` / `required`) and, for writes and admin paths, the allowed roles.
 Services re-check roles themselves (`requireRole` in `@foodflow/common`). The first ADMIN is promoted by SQL,

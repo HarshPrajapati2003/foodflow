@@ -859,4 +859,52 @@ because one upstream is down. That is how a partial outage becomes a total one, 
 themselves. The breaker's state is logged on every transition and exposed by `snapshot()` for a metrics page;
 readiness keeps asking only "can this instance serve *something*?".
 
+### Migrations are code (Milestone 4.6)
+A migration is a SQL file committed next to the code that needs it, reviewed in the same pull request, and
+applied in the same order everywhere: laptop, test database, CI, production. Prisma records each applied
+file with a checksum in `_prisma_migrations`, so an edited file is detected, not silently re-run. Two rules
+follow. Forward-only: there is no "down"; a mistake is fixed by a new migration, because production data
+has moved on and a reversal is a new change with its own risks. Immutable once merged: edit a migration
+only while it exists solely on your branch.
+
+### Expand and contract
+During a rolling deploy, the old version and the new version run at the same time against one database. A
+change that only the new code understands (rename a column, make it NOT NULL, drop it) breaks the old
+replicas mid-deploy. So every change is split: expand (add the nullable column, the new table, the new
+index) in one release, with code that writes both shapes; migrate data; contract (drop the old column, add
+the constraint) in a later release, after no running code needs the old shape. Slower, boring, and the only
+way to change a schema with zero downtime. A rename is therefore three releases, never one.
+
+### Who runs migrate deploy, and when
+Never the service on boot. Three reasons: N replicas starting together would race on DDL (Prisma holds an
+advisory lock, but the losers still wait, and a failed migration leaves a half-started fleet); the service
+image should not carry the CLI; and the role the service connects with should eventually have no DDL rights
+at all. Migrations are a job: `docker compose run --rm migrate` here, a CI step or a Kubernetes Job in
+Phase 11. It runs once, before the new version starts, with its own image that holds nothing but the schema,
+the migrations and the Prisma CLI. If it fails, the deploy stops and the old version keeps serving.
+
+### Drift: two questions, two checks
+"Is the database at the migrations I committed?" is `prisma migrate status`: it compares the migrations
+folder with `_prisma_migrations` and fails on pending or missing entries. "Did someone edit schema.prisma
+without writing a migration?" is `prisma migrate diff --from-config-datasource --to-schema --exit-code`:
+it compares the live database with the schema file and exits 2 on any difference, which also catches a
+column someone added by hand. `pnpm db:check` runs both for every service; Phase 11 puts it in CI so a
+schema edit without a migration cannot merge. Diffing the folder directly needs a shadow database; the
+live-database route avoids that and tests what matters, the database that will actually be deployed to.
+
+### Shadow and test databases
+`prisma migrate dev` builds a throwaway shadow database from the migrations folder to detect drift and
+generate the next file, which is why every service role was granted CREATEDB in the init script. The
+`<svc>_test_db` databases are different: real schemas, wiped by tests, migrated with `db:migrate:test`,
+never the dev data. Three databases per service (dev, test, shadow) is the price of keeping "what I am
+developing", "what tests destroy" and "what Prisma compares against" from ever touching each other.
+
+### Seed data goes through the API
+The demo data script registers accounts, creates restaurants, publishes them and adds menu items by
+calling nginx, not by inserting rows. Ids are minted by auth-service, so a SQL seed into `restaurant_db`
+could not know an owner id without reaching across databases, which no service may do. Every validation
+rule, ownership check, state transition and cache invalidation runs exactly as for a real client, so the
+seed can never create a state the API could not. It is also re-runnable: existing accounts are logged into,
+existing restaurants reused. Slower than SQL, and that is the point.
+
 *(entries continue as we build)*
