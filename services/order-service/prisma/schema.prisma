@@ -90,3 +90,36 @@ model OrderStatusHistory {
   @@index([orderId, at])
   @@map("order_status_history")
 }
+
+// Milestone 5.2. One row per (customer, Idempotency-Key). The key is reserved
+// BEFORE checkout runs (state IN_PROGRESS) and completed INSIDE the order's
+// transaction, so "order committed" and "key completed" are one atomic fact:
+// a crash can leave neither an order without its key nor a key without its
+// order. The stored response is replayed verbatim to a retry.
+enum IdempotencyState {
+  IN_PROGRESS
+  COMPLETED
+}
+
+model IdempotencyKey {
+  id             String           @id @default(uuid(7)) @db.Uuid
+  customerId     String           @map("customer_id") @db.Uuid
+  key            String           @db.VarChar(128)
+  // sha256 of method + path + canonical body: same key with a different
+  // request is a client bug, reported as 422, never silently replayed.
+  fingerprint    String           @db.Char(64)
+  state          IdempotencyState @default(IN_PROGRESS)
+  // Rotated on every (re)reservation. Completion is a compare-and-set on this
+  // token, so a request that lost its lease to a takeover cannot commit.
+  leaseToken     String           @map("lease_token") @db.Uuid
+  orderId        String?          @map("order_id") @db.Uuid
+  responseStatus Int?             @map("response_status")
+  responseBody   Json?            @map("response_body")
+  createdAt      DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt      DateTime         @updatedAt @map("updated_at") @db.Timestamptz(3)
+  expiresAt      DateTime         @map("expires_at") @db.Timestamptz(3)
+
+  @@unique([customerId, key])
+  @@index([expiresAt])
+  @@map("idempotency_keys")
+}

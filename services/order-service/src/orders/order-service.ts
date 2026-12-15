@@ -1,7 +1,7 @@
 import { AppError, type CallContext, ConflictError, NotFoundError } from "@foodflow/common";
 import type { Logger } from "@foodflow/logger";
 import type { AddressClient, CartClient, CartLine, ItemClient, RestaurantClient } from "../dependencies/clients.js";
-import type { OrderRecord, OrderRepository, OrderSummary, Page, Viewer } from "./order-repository.js";
+import type { IdempotentCompletion, OrderRecord, OrderRepository, OrderSummary, Page, Viewer } from "./order-repository.js";
 import type { CancelInput, CreateOrderInput, ListQuery } from "./schemas.js";
 import { canTransition } from "./transitions.js";
 
@@ -27,7 +27,7 @@ export class OrderService {
     private readonly logger: Logger,
   ) {}
 
-  async checkout(customer: Viewer, input: CreateOrderInput, ctx: CallContext): Promise<OrderRecord> {
+  async checkout(customer: Viewer, input: CreateOrderInput, ctx: CallContext, completion?: IdempotentCompletion): Promise<OrderRecord> {
     const cart = await this.deps.cart.get(customer.id, ctx);
     if (cart.restaurantId === null || cart.currency === null || cart.lines.length === 0) {
       throw new AppError(422, "CART_EMPTY", "Your cart is empty");
@@ -59,7 +59,7 @@ export class OrderService {
       totalMinor: subtotalMinor + this.opts.deliveryFeeMinor,
       addressSnapshot: address,
       items: lines.map(({ itemId, name, priceMinor, quantity, lineTotalMinor }) => ({ itemId, name, priceMinor, quantity, lineTotalMinor })),
-    });
+    }, completion);
 
     // The order is committed. Clearing the cart is a courtesy, not part of
     // the transaction (it cannot be: different store, different service). If

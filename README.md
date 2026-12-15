@@ -80,7 +80,7 @@ pnpm seed:demo                     # demo owner + two published restaurants with
 
 | What | Where |
 |---|---|
-| Public entry point (nginx → api-gateway) | http://localhost:8000 (try `/restaurants`, `/auth/register`, `/auth/login`, `/auth/me` with a Bearer token, `/.well-known/jwks.json`, `/users/me`, `/users/me/addresses`, `/restaurants?city=Pune`, `/restaurants/mine`, `PATCH /restaurants/:id/status`, `/menus/:restaurantId` (watch `X-Cache`), `PUT /cart/items/:itemId`, `/cart`, `POST /orders { addressId }`, `/orders`, `POST /orders/:id/cancel`, `/nginx/health`) |
+| Public entry point (nginx → api-gateway) | http://localhost:8000 (try `/restaurants`, `/auth/register`, `/auth/login`, `/auth/me` with a Bearer token, `/.well-known/jwks.json`, `/users/me`, `/users/me/addresses`, `/restaurants?city=Pune`, `/restaurants/mine`, `PATCH /restaurants/:id/status`, `/menus/:restaurantId` (watch `X-Cache`), `PUT /cart/items/:itemId`, `/cart`, `POST /orders { addressId }` with an `Idempotency-Key` header, `/orders`, `POST /orders/:id/cancel`, `/nginx/health`) |
 | Kafka UI | http://localhost:8080 |
 | PostgreSQL / Redis / Kafka from the host | localhost:5433 / localhost:6379 / localhost:29092 |
 | Services | **not** published to the host; reachable only through nginx → api-gateway |
@@ -112,6 +112,11 @@ address from user-service, requires the restaurant to be ACTIVE, re-validates ev
 → 422, repriced → 409 with details), and writes order, lines and the first status-history row in one transaction, then
 clears the cart best effort. The full lifecycle is one transition table (who may move an order from which state to
 which); 5.1 uses CREATED and customer cancel (compare-and-set + history row). Synchronous for now; Kafka is Phase 6.
+
+`POST /orders` requires an `Idempotency-Key` header (Phase 5.2): mint a UUID per attempt and resend the same one
+on retry. The first outcome is stored in `order_db.idempotency_keys` (completed inside the order's own
+transaction) and replayed with `Idempotency-Replayed: true`; same key with a different body is 422
+`IDEMPOTENCY_KEY_REUSED`; a duplicate still in flight is 409 with `Retry-After`; keys expire after 24 h.
 Schema changes (Phase 4.6) are forward-only Prisma migrations committed next to the code, applied by a job
 (`docker compose run --rm migrate`, image in [infrastructure/migrate/](infrastructure/migrate/)) before the
 new version starts, and checked for drift with `pnpm db:check`; see ADR-027 for the expand/contract rules.

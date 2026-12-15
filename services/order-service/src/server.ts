@@ -5,6 +5,7 @@ import { createApp } from "./app.js";
 import { type Env, loadConfig } from "./config.js";
 import { createDb, pingDb } from "./db.js";
 import { HttpAddressClient, HttpCartClient, HttpItemClient, HttpRestaurantClient } from "./dependencies/clients.js";
+import { IdempotencyRepository } from "./idempotency/idempotency-repository.js";
 
 /** One InternalClient per upstream: each gets its own breaker and retry budget. */
 function internal(env: Env, logger: Logger, dependency: string, baseUrl: string): InternalClient {
@@ -36,6 +37,7 @@ function main(): void {
       items: new HttpItemClient(internal(env, logger, "menu-service", env.MENU_SERVICE_URL)),
     },
     deliveryFeeMinor: env.DELIVERY_FEE_MINOR,
+    idempotency: { ttlMs: env.IDEMPOTENCY_TTL_HOURS * 3_600_000, leaseMs: env.IDEMPOTENCY_LEASE_MS },
     version: process.env["APP_VERSION"] ?? "dev",
     readinessChecks: {
       lifecycle: () => {
@@ -52,6 +54,21 @@ function main(): void {
   });
   server.keepAliveTimeout = 65_000;
   server.headersTimeout = 66_000;
+
+  // Expired idempotency keys are ignored on read; this just keeps the table small.
+  // An interval is enough for one instance; with N instances it runs N times,
+  // harmlessly (DELETE ... WHERE expires_at < now() is idempotent). Phase 11
+  // moves housekeeping like this into a scheduled job.
+  const housekeeping = new IdempotencyRepository(db, { ttlMs: 0, leaseMs: 0 });
+  const sweep = setInterval(() => {
+    housekeeping
+      .sweepExpired()
+      .then((deleted) => {
+        if (deleted > 0) logger.info({ deleted }, "expired idempotency keys swept");
+      })
+      .catch((err: unknown) => logger.warn({ err }, "idempotency sweep failed"));
+  }, 10 * 60_000);
+  sweep.unref();
 
   const shutdown = (signal: NodeJS.Signals): void => {
     if (state.shuttingDown) return;

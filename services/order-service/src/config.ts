@@ -18,6 +18,10 @@ export const envSchema = baseEnvSchema.extend({
   ...internal,
   /** Flat delivery fee in minor units. */
   DELIVERY_FEE_MINOR: z.coerce.number().int().min(0).max(100_000).default(3_000),
+  /** How long a completed Idempotency-Key keeps replaying its response. */
+  IDEMPOTENCY_TTL_HOURS: z.coerce.number().int().min(1).max(168).default(24),
+  /** How long an in-progress reservation is trusted before a retry may take it over. Must exceed the slowest honest checkout. */
+  IDEMPOTENCY_LEASE_MS: z.coerce.number().int().min(1_000).max(300_000).default(30_000),
 });
 
 export type Env = z.infer<typeof envSchema>;

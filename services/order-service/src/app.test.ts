@@ -1,8 +1,12 @@
+import { randomUUID } from "node:crypto";
 import request from "supertest";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createLogger } from "@foodflow/logger";
 import { ServiceUnavailableError } from "@foodflow/common";
 import { createApp } from "./app.js";
+import { fingerprint } from "./idempotency/fingerprint.js";
+import { IdempotencyRepository } from "./idempotency/idempotency-repository.js";
+import { OrderRepository } from "./orders/order-repository.js";
 import { createDb } from "./db.js";
 import type { AddressClient, AddressSnapshot, CartClient, CartSnapshot, ItemClient, ItemSummary, RestaurantClient, RestaurantSummary } from "./dependencies/clients.js";
 
@@ -21,6 +25,8 @@ const rice = "0193e9c0-0000-7000-8000-0000000000a2";
 const naan = "0193e9c0-0000-7000-8000-0000000000a3";
 const home = "0193e9c0-0000-7000-8000-0000000000aa";
 const as = (id: string, role = "CUSTOMER") => ({ "x-user-id": id, "x-user-role": role });
+/** A fresh Idempotency-Key per attempt, exactly as a client should. */
+const idem = (key = randomUUID()) => ({ "Idempotency-Key": key });
 
 const fakes = {
   cart: { snapshot: null as CartSnapshot | null, cleared: [] as string[], clearFails: false },
@@ -48,10 +54,11 @@ const fullCart = (): CartSnapshot => ({
 });
 
 beforeAll(() => {
-  app = createApp({ logger, db, clients: { cart, addresses, restaurants, items }, deliveryFeeMinor: 3000 });
+  app = createApp({ logger, db, clients: { cart, addresses, restaurants, items }, deliveryFeeMinor: 3000, idempotency: { ttlMs: 60_000, leaseMs: 5_000 } });
 });
 beforeEach(async () => {
   await db.order.deleteMany();
+  await db.idempotencyKey.deleteMany();
   fakes.cart = { snapshot: fullCart(), cleared: [], clearFails: false };
   fakes.itemsDown = false;
   fakes.items[dal]!.priceMinor = 9900;
@@ -64,13 +71,13 @@ afterAll(async () => {
 describe("POST /orders (checkout)", () => {
   it("requires a customer identity and a strict body", async () => {
     expect((await request(app).post("/orders").send({ addressId: home })).status).toBe(401);
-    expect((await request(app).post("/orders").set(as(bob, "RESTAURANT_OWNER")).send({ addressId: home })).status).toBe(403);
-    const smuggled = await request(app).post("/orders").set(as(alice)).send({ addressId: home, totalMinor: 1 });
+    expect((await request(app).post("/orders").set(idem()).set(as(bob, "RESTAURANT_OWNER")).send({ addressId: home })).status).toBe(403);
+    const smuggled = await request(app).post("/orders").set(idem()).set(as(alice)).send({ addressId: home, totalMinor: 1 });
     expect(smuggled.status).toBe(400);
   });
 
   it("places the order from the cart with menu prices, snapshots the address, clears the cart", async () => {
-    const res = await request(app).post("/orders").set(as(alice)).send({ addressId: home });
+    const res = await request(app).post("/orders").set(idem()).set(as(alice)).send({ addressId: home });
     expect(res.status).toBe(201);
     const order = res.body.data.order;
     expect(order).toMatchObject({ customerId: alice, restaurantId: r1, status: "CREATED", currency: "INR", subtotalMinor: 25700, deliveryFeeMinor: 3000, totalMinor: 28700 });
@@ -83,29 +90,29 @@ describe("POST /orders (checkout)", () => {
 
   it("refuses an empty cart, an unknown address and a restaurant that is not ACTIVE", async () => {
     fakes.cart.snapshot = null;
-    const empty = await request(app).post("/orders").set(as(alice)).send({ addressId: home });
+    const empty = await request(app).post("/orders").set(idem()).set(as(alice)).send({ addressId: home });
     expect(empty.status).toBe(422);
     expect(empty.body.error.code).toBe("CART_EMPTY");
 
     fakes.cart.snapshot = fullCart();
-    const badAddress = await request(app).post("/orders").set(as(alice)).send({ addressId: dal });
+    const badAddress = await request(app).post("/orders").set(idem()).set(as(alice)).send({ addressId: dal });
     expect(badAddress.body.error.code).toBe("UNKNOWN_ADDRESS");
 
     fakes.restaurants[r1].status = "SUSPENDED";
-    const closed = await request(app).post("/orders").set(as(alice)).send({ addressId: home });
+    const closed = await request(app).post("/orders").set(idem()).set(as(alice)).send({ addressId: home });
     expect(closed.body.error.code).toBe("RESTAURANT_UNAVAILABLE");
     expect(await db.order.count()).toBe(0);
   });
 
   it("the menu is the authority: sold-out lines are 422, repriced lines are 409 with the details", async () => {
     fakes.cart.snapshot = { ...fullCart(), lines: [...fullCart().lines, { itemId: naan, name: "Naan", priceMinor: 4000, quantity: 1 }] };
-    const soldOut = await request(app).post("/orders").set(as(alice)).send({ addressId: home });
+    const soldOut = await request(app).post("/orders").set(idem()).set(as(alice)).send({ addressId: home });
     expect(soldOut.status).toBe(422);
     expect(soldOut.body.error).toMatchObject({ code: "ITEM_UNAVAILABLE", details: { itemId: naan } });
 
     fakes.cart.snapshot = fullCart();
     fakes.items[dal]!.priceMinor = 12900;
-    const repriced = await request(app).post("/orders").set(as(alice)).send({ addressId: home });
+    const repriced = await request(app).post("/orders").set(idem()).set(as(alice)).send({ addressId: home });
     expect(repriced.status).toBe(409);
     expect(repriced.body.error.code).toBe("PRICE_CHANGED");
     expect(repriced.body.error.details.changes).toEqual([{ itemId: dal, name: "Dal", cartPriceMinor: 9900, currentPriceMinor: 12900 }]);
@@ -114,11 +121,11 @@ describe("POST /orders (checkout)", () => {
 
   it("a failed cart clear does not fail the order; a dead menu-service does (503)", async () => {
     fakes.cart.clearFails = true;
-    const res = await request(app).post("/orders").set(as(alice)).send({ addressId: home });
+    const res = await request(app).post("/orders").set(idem()).set(as(alice)).send({ addressId: home });
     expect(res.status).toBe(201);
 
     fakes.itemsDown = true;
-    const down = await request(app).post("/orders").set(as(alice)).send({ addressId: home });
+    const down = await request(app).post("/orders").set(idem()).set(as(alice)).send({ addressId: home });
     expect(down.status).toBe(503);
     expect(down.body.error.details.dependency).toBe("menu-service");
   });
@@ -126,7 +133,7 @@ describe("POST /orders (checkout)", () => {
 
 describe("GET /orders, GET /orders/:id, POST /orders/:id/cancel", () => {
   async function place(): Promise<string> {
-    const res = await request(app).post("/orders").set(as(alice)).send({ addressId: home });
+    const res = await request(app).post("/orders").set(idem()).set(as(alice)).send({ addressId: home });
     expect(res.status).toBe(201);
     return res.body.data.order.id as string;
   }
@@ -157,5 +164,152 @@ describe("GET /orders, GET /orders/:id, POST /orders/:id/cancel", () => {
     expect(again.body.error).toMatchObject({ code: "INVALID_STATUS_TRANSITION", details: { from: "CANCELLED", to: "CANCELLED" } });
 
     expect((await request(app).post(`/orders/${id}/cancel`).set(as(bob)).send({})).status).toBe(404);
+  });
+});
+
+describe("Idempotency-Key on POST /orders (5.2)", () => {
+  const body = { addressId: home };
+  const post = (key: string, user = alice, payload: unknown = body) => request(app).post("/orders").set(idem(key)).set(as(user)).send(payload);
+  const keyRows = () => db.idempotencyKey.findMany({ orderBy: { createdAt: "asc" } });
+
+  it("requires a well-formed key; a bad key burns nothing", async () => {
+    const missing = await request(app).post("/orders").set(as(alice)).send(body);
+    expect(missing.status).toBe(400);
+    expect(missing.body.error.code).toBe("IDEMPOTENCY_KEY_REQUIRED");
+    const short = await post("abc");
+    expect(short.status).toBe(400);
+    expect(short.body.error.code).toBe("IDEMPOTENCY_KEY_INVALID");
+    expect(await db.order.count()).toBe(0);
+    expect(await keyRows()).toHaveLength(0);
+  });
+
+  it("replays the first response to a retry, byte for byte, and creates exactly one order", async () => {
+    const key = randomUUID();
+    const first = await post(key);
+    expect(first.status).toBe(201);
+    expect(first.headers["idempotency-replayed"]).toBeUndefined();
+
+    // The world moves on (cart refilled, price changed): the retry must NOT see any of it.
+    fakes.cart.snapshot = { restaurantId: r1, currency: "INR", lines: [{ itemId: rice, name: "Rice", priceMinor: 5900, quantity: 9 }] };
+    fakes.items[dal]!.priceMinor = 1;
+
+    const retry = await post(key);
+    expect(retry.status).toBe(201);
+    expect(retry.headers["idempotency-replayed"]).toBe("true");
+    expect(retry.body).toEqual(first.body);
+    expect(fakes.cart.cleared).toEqual([alice]); // checkout ran once
+
+    expect(await db.order.count()).toBe(1);
+    const rows = await keyRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ customerId: alice, key, state: "COMPLETED", orderId: first.body.data.order.id, responseStatus: 201 });
+  });
+
+  it("the same key with a different request is a client bug: 422, nothing replayed, nothing created", async () => {
+    const key = randomUUID();
+    expect((await post(key)).status).toBe(201);
+    const reused = await post(key, alice, { addressId: randomUUID() });
+    expect(reused.status).toBe(422);
+    expect(reused.body.error.code).toBe("IDEMPOTENCY_KEY_REUSED");
+    expect(await db.order.count()).toBe(1);
+  });
+
+  it("keys are scoped per customer: two customers may send the same key", async () => {
+    const key = randomUUID();
+    expect((await post(key)).status).toBe(201);
+    const bobs = await post(key, bob); // bob has no saved address in the fake
+    expect(bobs.status).toBe(422);
+    expect(bobs.body.error.code).toBe("UNKNOWN_ADDRESS");
+    expect(bobs.headers["idempotency-replayed"]).toBeUndefined();
+    expect(await keyRows()).toHaveLength(2);
+  });
+
+  it("a 4xx outcome is an answer and is replayed; a 5xx is not an answer and the retry gets a real attempt", async () => {
+    const empty = randomUUID();
+    fakes.cart.snapshot = null;
+    const firstEmpty = await post(empty);
+    expect(firstEmpty.status).toBe(422);
+    expect(firstEmpty.body.error.code).toBe("CART_EMPTY");
+    fakes.cart.snapshot = fullCart();
+    const replayedEmpty = await post(empty);
+    expect(replayedEmpty.status).toBe(422);
+    expect(replayedEmpty.headers["idempotency-replayed"]).toBe("true");
+    expect(replayedEmpty.body).toEqual(firstEmpty.body);
+
+    const down = randomUUID();
+    fakes.itemsDown = true;
+    expect((await post(down)).status).toBe(503);
+    await new Promise((r) => setTimeout(r, 50)); // the release runs after the response is flushed
+    expect((await keyRows()).filter((k) => k.key === down)).toHaveLength(0);
+    fakes.itemsDown = false;
+    const real = await post(down);
+    expect(real.status).toBe(201);
+    expect(real.headers["idempotency-replayed"]).toBeUndefined();
+    expect(await db.order.count()).toBe(1);
+  });
+
+  it("concurrent retries with one key create exactly one order; losers are told to retry", async () => {
+    const key = randomUUID();
+    const results = await Promise.all(Array.from({ length: 6 }, () => post(key)));
+    const statuses = results.map((r) => r.status);
+    expect(statuses.every((s) => s === 201 || s === 409)).toBe(true);
+    expect(statuses.filter((s) => s === 201).length).toBeGreaterThanOrEqual(1);
+    for (const r of results.filter((r) => r.status === 409)) {
+      expect(r.body.error.code).toBe("IDEMPOTENCY_REQUEST_IN_PROGRESS");
+      expect(r.headers["retry-after"]).toBe("1");
+    }
+    const ids = new Set(results.filter((r) => r.status === 201).map((r) => r.body.data.order.id));
+    expect(ids.size).toBe(1);
+    expect(await db.order.count()).toBe(1);
+  });
+
+  it("an abandoned reservation (crashed attempt) is taken over once the lease has expired", async () => {
+    const key = randomUUID();
+    await db.idempotencyKey.create({
+      data: {
+        customerId: alice, key, fingerprint: fingerprint("POST", "/orders", body), leaseToken: randomUUID(),
+        updatedAt: new Date(Date.now() - 10_000), expiresAt: new Date(Date.now() + 60_000),
+      },
+    });
+    const res = await post(key);
+    expect(res.status).toBe(201);
+    const [row] = await keyRows();
+    expect(row).toMatchObject({ key, state: "COMPLETED", orderId: res.body.data.order.id });
+  });
+
+  it("an attempt that lost its lease to a takeover rolls back instead of committing a second order", async () => {
+    const store = new IdempotencyRepository(db, { ttlMs: 60_000, leaseMs: 5_000 });
+    const reserved = await store.reserve({ customerId: alice, key: randomUUID(), fingerprint: "f".repeat(64) });
+    if (reserved.kind !== "reserved") throw new Error("expected a reservation");
+    await db.idempotencyKey.update({ where: { id: reserved.id }, data: { leaseToken: randomUUID() } }); // someone took over
+
+    const orders = new OrderRepository(db);
+    const input = {
+      customerId: alice, restaurantId: r1, currency: "INR", subtotalMinor: 100, deliveryFeeMinor: 0, totalMinor: 100,
+      addressSnapshot: address, items: [{ itemId: dal, name: "Dal", priceMinor: 100, quantity: 1, lineTotalMinor: 100 }],
+    };
+    await expect(orders.create(input, { keyId: reserved.id, leaseToken: reserved.leaseToken, render: (o) => ({ status: 201, body: { id: o.id } }) }))
+      .rejects.toMatchObject({ code: "IDEMPOTENCY_LEASE_LOST" });
+    expect(await db.order.count()).toBe(0);
+  });
+
+  it("expired keys are ignored by checkout and removed by the sweep", async () => {
+    const key = randomUUID();
+    await db.idempotencyKey.create({
+      data: {
+        customerId: alice, key, fingerprint: "0".repeat(64), state: "COMPLETED", leaseToken: randomUUID(),
+        responseStatus: 418, responseBody: { stale: true }, expiresAt: new Date(Date.now() - 1_000),
+      },
+    });
+    const res = await post(key); // different fingerprint AND completed, but expired: treated as new
+    expect(res.status).toBe(201);
+    expect(res.headers["idempotency-replayed"]).toBeUndefined();
+
+    await db.idempotencyKey.create({
+      data: { customerId: bob, key: randomUUID(), fingerprint: "0".repeat(64), leaseToken: randomUUID(), expiresAt: new Date(Date.now() - 1_000) },
+    });
+    const store = new IdempotencyRepository(db, { ttlMs: 60_000, leaseMs: 5_000 });
+    expect(await store.sweepExpired()).toBe(1);
+    expect(await keyRows()).toHaveLength(1);
   });
 });

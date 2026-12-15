@@ -10,6 +10,7 @@ import {
   type HealthCheck,
 } from "@foodflow/common";
 import type { Db } from "./db.js";
+import { IdempotencyRepository, type IdempotencyOptions } from "./idempotency/idempotency-repository.js";
 import type { CheckoutDeps } from "./orders/order-service.js";
 import { OrderRepository } from "./orders/order-repository.js";
 import { orderRouter } from "./orders/order-router.js";
@@ -20,6 +21,7 @@ export interface AppDeps {
   db: Db;
   clients: CheckoutDeps;
   deliveryFeeMinor: number;
+  idempotency: IdempotencyOptions;
   readinessChecks?: Record<string, HealthCheck>;
   version?: string;
 }
@@ -45,7 +47,7 @@ export function createApp(deps: AppDeps): Express {
   app.use(express.json({ limit: "10kb" })); // checkout is one address id; cancel is one reason
 
   const service = new OrderService(new OrderRepository(deps.db), deps.clients, { deliveryFeeMinor: deps.deliveryFeeMinor }, deps.logger);
-  app.use("/orders", orderRouter(service));
+  app.use("/orders", orderRouter(service, new IdempotencyRepository(deps.db, deps.idempotency)));
 
   app.use(notFoundHandler());
   app.use(errorHandler(deps.logger));

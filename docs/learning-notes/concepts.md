@@ -964,4 +964,44 @@ addresses within one TTL with no nginx restart. The general rule: any address a 
 is a cache, and a cache without a TTL is a future outage. The JWKS cache (3.4) and the restaurant summary
 cache (4.3) follow the same rule for the same reason.
 
+### A timeout is not an answer (Milestone 5.2)
+The client sends `POST /orders`, the connection drops after 3 s, and the response never arrives. Was the
+order created? The client cannot know: the request may have died in nginx, in the gateway, in order-service
+before the commit, or AFTER the commit on the way back. Retrying blindly can double the order; giving up can
+lose it. Every "create" endpoint that costs money needs a way for the client to say "this is the same attempt
+as before". That is the Idempotency-Key protocol (Stripe's design, now an IETF draft): the client mints a key
+per ATTEMPT, resends the same key on retry, and the server stores the first outcome and replays it.
+Code: `services/order-service/src/idempotency/`.
+
+### Reserve first, then act, then complete inside the same transaction
+The key row is INSERTed (state IN_PROGRESS) before checkout runs; the UNIQUE index on (customer_id, key) is
+the referee that lets exactly one of N concurrent retries through. The row is marked COMPLETED, with the
+response body, INSIDE the transaction that writes the order. Two facts, "order exists" and "key knows about
+it", commit or roll back together. Do it after the handler instead and there is a window where the order is
+committed but the key is not; a crash there and the retry creates a second order. This is the same move as
+the outbox pattern in Phase 6: whatever must be true together is written together.
+
+### Lease, not lock: a crashed attempt must not poison the key
+If the process dies mid-checkout the row stays IN_PROGRESS. Returning 409 "in progress" for 24 hours would be
+honest and useless. So an IN_PROGRESS row older than the lease (30 s, longer than the slowest honest checkout)
+can be taken over by a retry, by compare-and-set on a `lease_token` that every reservation rotates. The slow
+original, if it is in fact alive, completes its key with the SAME compare-and-set, matches 0 rows, and rolls
+its order back: one order, never two. Note what the lease length trades: too short and a slow-but-alive
+attempt gets rolled back for nothing; too long and a real crash blocks the customer that long.
+
+### Which outcomes are answers
+A 2xx is an answer: replay it. A 4xx is an answer too: "your cart was empty" was the truth about THAT attempt,
+and a client that wants another attempt mints another key. A 5xx (menu-service down, timeout, our own bug) is
+NOT an answer: the reservation is released so the retry gets a real attempt. Storing 5xx would turn a 10-second
+outage into "this customer can never place this order". Same key with a different body is a client bug and
+gets 422, never a guess about which body was meant.
+
+### Why Postgres and not Redis for the keys
+Redis `SET NX EX` is the textbook idempotency store, and it would have been fine for the reservation alone.
+It fails the second requirement: the completion must commit WITH the order, and a transaction cannot span
+Redis and Postgres. The replay path is a primary-key read, which Postgres serves in well under a millisecond,
+so there is nothing to cache. Rule of thumb from this milestone: put the idempotency record where the thing it
+protects lives. (Phase 6's idempotent consumers will do the same: the processed-message table sits in the
+consumer's own database.)
+
 *(entries continue as we build)*

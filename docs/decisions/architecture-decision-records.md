@@ -327,6 +327,35 @@ keep one dead dependency from tripping the breaker to a healthy one.
 No idempotency yet: a retried POST creates two orders (5.2). No `version` column yet: CAS on status alone
 (5.3). Restaurant owners cannot see their orders yet (5.5). 404 from cart-service is treated as an empty cart.
 
+## ADR-029: Idempotency-Key on checkout, stored in Postgres and completed inside the order transaction
+
+**Context.** A client that times out on `POST /orders` cannot know whether the order was created. Retrying
+blindly doubles the order; not retrying loses it. 5.2 makes the retry safe.
+**Options.** Key in Redis (SET NX + TTL) vs a Postgres row with a unique index; complete the key after the
+handler (middleware only) vs inside the order's transaction; replay the original response vs re-run checkout
+and hope; store 4xx outcomes vs only 2xx; treat an in-flight duplicate as 409 vs block until the first
+finishes; a fixed "in progress" state vs a lease that a retry can take over; header optional vs required.
+**Decision.** `Idempotency-Key` is REQUIRED on `POST /orders` (400 without it). Table `idempotency_keys`
+with UNIQUE (customer_id, key), a SHA-256 fingerprint of method + path + canonical body, state
+IN_PROGRESS/COMPLETED, a `lease_token`, the stored response, and `expires_at` (24 h). The middleware
+reserves the key (INSERT; on conflict: expired → delete and retry, fingerprint differs → 422
+`IDEMPOTENCY_KEY_REUSED`, COMPLETED → replay with `Idempotency-Replayed: true`, IN_PROGRESS within the
+lease → 409 `IDEMPOTENCY_REQUEST_IN_PROGRESS` + `Retry-After`, IN_PROGRESS past the lease → take it over
+by compare-and-set on the lease token). Checkout completes the key INSIDE the order transaction with a
+compare-and-set on the lease token (0 rows → roll back, `IDEMPOTENCY_LEASE_LOST`). A 4xx is stored and
+replayed; a 5xx releases the reservation. Expired rows are swept every 10 minutes. Gateway CORS allows the
+request header and exposes `Idempotency-Replayed`.
+**Why.** Postgres, not Redis: the key and the order must commit together, which only works in one database,
+and the unique index is already the exactly-once referee; a replay is a primary-key read. Required, not
+optional: a checkout that can be doubled is a bug the client can forget to avoid. Stored 4xx: "your cart was
+empty" is the answer to THAT attempt; the client mints a new key for a new attempt. Released 5xx: the server
+never gave an answer, so the retry deserves a real attempt. Lease takeover: a crashed attempt must not block
+the key for 24 hours; the lease-token CAS guarantees the slow original cannot commit after a takeover.
+**Consequences.** Clients must mint a key per attempt (the Postman request does). The replayed body carries
+the original `requestId`. Two customers may share a key (scoped per customer). The lease (30 s) must exceed
+the slowest honest checkout; a shorter lease risks a rollback on a slow but alive attempt. The middleware is
+service-local for now; payment-service (5.4) is the second user and the moment it moves to `@foodflow/common`.
+
 ## ADR-011: Transactional Outbox + idempotent consumers for at-least-once delivery
 
 **Context.** The dual-write problem: writing to PostgreSQL and publishing to Kafka cannot be made atomic directly.
