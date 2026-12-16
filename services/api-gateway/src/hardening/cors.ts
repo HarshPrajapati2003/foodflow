@@ -8,10 +8,10 @@ export interface CorsOptions {
 }
 
 /** Request headers a browser may send us beyond the CORS-safelisted ones. */
-const ALLOWED_REQUEST_HEADERS = "Authorization, Content-Type, X-Request-ID, Idempotency-Key";
+const ALLOWED_REQUEST_HEADERS = "Authorization, Content-Type, X-Request-ID, Idempotency-Key, If-Match";
 /** Response headers JavaScript may read; everything else is hidden from cross-origin scripts. */
 const EXPOSED_RESPONSE_HEADERS =
-  "X-Request-ID, RateLimit-Limit, RateLimit-Remaining, RateLimit-Reset, Retry-After, Idempotency-Replayed";
+  "X-Request-ID, RateLimit-Limit, RateLimit-Remaining, RateLimit-Reset, Retry-After, Idempotency-Replayed, ETag";
 const ALLOWED_METHODS = "GET, POST, PUT, PATCH, DELETE";
 
 /**

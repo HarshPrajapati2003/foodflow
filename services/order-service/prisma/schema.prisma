@@ -47,6 +47,10 @@ model Order {
   // The delivery address as it was at checkout. JSON, not columns: the order
   // never queries by street, and the shape belongs to user-service.
   addressSnapshot  Json        @map("address_snapshot")
+  // Optimistic lock (5.3). Every write to the row is a compare-and-set on
+  // (id, version) and bumps it; a stale writer matches zero rows and gets 409.
+  // Exposed as the ETag of GET /orders/:id so clients can send If-Match.
+  version          Int         @default(0)
   items            OrderItem[]
   history          OrderStatusHistory[]
   createdAt        DateTime    @default(now()) @map("created_at") @db.Timestamptz(3)

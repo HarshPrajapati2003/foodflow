@@ -99,12 +99,48 @@ export class OrderService {
     return this.orders.listForCustomer(customerId, query);
   }
 
-  /** Read, decide against the table, then compare-and-set. A concurrent move between read and write is a 409, not a lost update. */
-  async cancel(id: string, viewer: Viewer, input: CancelInput): Promise<OrderRecord> {
+  /**
+   * Read, decide against the table, then compare-and-set on (status, version).
+   * A concurrent write between our read and our write is a 409, not a lost
+   * update. `ifMatch` is the client's OWN read (the ETag it got from GET):
+   * when it is stale we answer 412 before deciding anything, because the
+   * client is reasoning about an order that no longer exists in that form.
+   */
+  async cancel(id: string, viewer: Viewer, input: CancelInput, ifMatch?: Precondition): Promise<OrderRecord> {
     const order = await this.get(id, viewer);
+    if (ifMatch && !ifMatch.accepts(order.version)) {
+      throw new AppError(412, "PRECONDITION_FAILED", "The order changed since you last fetched it; fetch it again and retry", { currentVersion: order.version });
+    }
     if (!canTransition(order.status, "CANCELLED", viewer.role)) {
       throw new ConflictError("INVALID_STATUS_TRANSITION", `An order in state ${order.status} cannot be cancelled`, { from: order.status, to: "CANCELLED" });
     }
-    return this.orders.transition(id, order.status, "CANCELLED", { id: viewer.id, role: viewer.role }, input.reason ?? "cancelled by customer");
+    return this.orders.transition(id, { status: order.status, version: order.version }, "CANCELLED", { id: viewer.id, role: viewer.role }, input.reason ?? "cancelled by customer");
   }
+}
+
+/** A parsed If-Match header: either any version (`*`) or a set of versions the client has seen. */
+export interface Precondition {
+  accepts(version: number): boolean;
+}
+
+/** ETag for an order: a strong validator derived from the version, quoted as RFC 9110 requires. */
+export const etagOf = (version: number): string => `"${version}"`;
+
+/**
+ * Parse `If-Match`. Accepts `*`, one tag, or a comma list; tolerates the weak
+ * marker `W/` (we compare versions, not bytes). Anything unparseable is a 400:
+ * a precondition we cannot read must not be silently ignored, or the client
+ * believes it is protected when it is not.
+ */
+export function parseIfMatch(header: string | undefined): Precondition | undefined {
+  if (header === undefined) return undefined;
+  const raw = header.trim();
+  if (raw === "*") return { accepts: () => true };
+  const versions = new Set<number>();
+  for (const part of raw.split(",")) {
+    const m = /^\s*(?:W\/)?"(\d{1,9})"\s*$/.exec(part);
+    if (!m) throw new AppError(400, "INVALID_IF_MATCH", "If-Match must be * or a quoted ETag as returned by GET /orders/:id", { header });
+    versions.add(Number(m[1]));
+  }
+  return { accepts: (v) => versions.has(v) };
 }

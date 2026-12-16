@@ -356,6 +356,37 @@ the original `requestId`. Two customers may share a key (scoped per customer). T
 the slowest honest checkout; a shorter lease risks a rollback on a slow but alive attempt. The middleware is
 service-local for now; payment-service (5.4) is the second user and the moment it moves to `@foodflow/common`.
 
+## ADR-030: Optimistic locking on orders with a version column, surfaced as ETag / If-Match, shipped as expand-and-contract
+
+**Context.** 5.1's compare-and-set named the status only. 5.4 and 5.5 add writes that leave the status alone
+(payment id, restaurant decision, partner assignment), and two such writers could both succeed and silently
+overwrite each other. The column also had to be added to a table that, in production, is live and large.
+**Options.** `SELECT ... FOR UPDATE` around every write (pessimistic) vs a version column (optimistic);
+version checked server-side only vs also offered to clients as an HTTP validator; `updated_at` as the
+validator vs an integer; one migration `ADD COLUMN ... NOT NULL DEFAULT 0` vs expand/backfill/contract;
+`SET NOT NULL` directly vs via a `NOT VALID` CHECK constraint.
+**Decision.** `orders.version INTEGER NOT NULL DEFAULT 0`. Every write is `UPDATE ... WHERE id = ? AND
+status = ? AND version = ?` and bumps the version; zero rows → 409 `ORDER_MODIFIED`. `GET /orders/:id`
+(and the 201 / cancel responses) send `ETag: "<version>"`; `POST /orders/:id/cancel` accepts an optional
+`If-Match` (`*`, one tag, or a list; weak markers tolerated) and answers 412 `PRECONDITION_FAILED` when it
+does not match the current version, 400 `INVALID_IF_MATCH` when unparseable. Three migrations: expand
+(`ADD COLUMN version INTEGER DEFAULT 0`, catalog default, no rewrite), backfill (`UPDATE ... WHERE version
+IS NULL`, batched by a script at scale), contract (`CHECK (version IS NOT NULL) NOT VALID` → `VALIDATE
+CONSTRAINT` → `SET NOT NULL` → drop the CHECK). Gateway CORS allows `If-Match` and exposes `ETag`.
+**Why.** Optimistic because conflicts are rare and the row is read before every decision anyway; a row lock
+would hold a connection across four upstream calls. An integer because it is exact and cheap to compare;
+timestamps collide and depend on clocks. Offered as ETag because the client's own read is a fact the server
+cannot know otherwise: the server-side CAS protects against lost updates between read and write inside ONE
+request, If-Match protects the client's decision made from an EARLIER read. Expand/contract because a single
+`ADD COLUMN NOT NULL` without a default rewrites the table under an exclusive lock, and a plain
+`SET NOT NULL` scans it under the same lock; the NOT VALID route keeps reads and writes flowing.
+**Consequences.** Every repository write must carry the expected version (the type system enforces it on
+`transition`). Clients that ignore ETags lose nothing; clients that use them get 412 instead of acting on a
+stale view. The three-step migration ships in one release here but is designed to ship across three in
+production; `pnpm db:check` confirms the final state matches `schema.prisma`. nginx gzip downgrades the ETag to
+weak (`W/"n"`) on the wire; `parseIfMatch` compares versions and ignores the marker, a documented deviation
+from RFC 9110's strong-comparison rule for `If-Match`.
+
 ## ADR-011: Transactional Outbox + idempotent consumers for at-least-once delivery
 
 **Context.** The dual-write problem: writing to PostgreSQL and publishing to Kafka cannot be made atomic directly.

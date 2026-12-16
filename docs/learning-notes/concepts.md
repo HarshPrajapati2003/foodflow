@@ -1004,4 +1004,47 @@ so there is nothing to cache. Rule of thumb from this milestone: put the idempot
 protects lives. (Phase 6's idempotent consumers will do the same: the processed-message table sits in the
 consumer's own database.)
 
+### Three ways to stop a lost update (Milestone 5.3)
+Two writers read the same order and both write. Without protection the second write silently erases the
+first. FoodFlow has now used all three defences, each where it fits. Pessimistic: `SELECT ... FOR UPDATE`
+(4.1 addresses) blocks the second reader until the first commits; right when a decision needs several rows
+and the critical section is short and local. Compare-and-set on the field you are changing (4.2 restaurant
+status, 5.1 order status) costs nothing extra but only notices concurrent changes to THAT field. Optimistic
+locking with a version column (5.3) is the general form: every write names the version it read and bumps
+it, so any concurrent write, to any column, makes the stale one match zero rows. Order writes now go through
+four upstream calls; holding a row lock across those would pin a connection for seconds, so optimistic it is.
+Code: `services/order-service/src/orders/order-repository.ts` (`transition`).
+
+### A version is an ETag the client can hold
+The server-side compare-and-set protects the window between the service's read and its write inside one
+request. It cannot know what the CLIENT saw. A support agent looks at an order, walks away, comes back after
+the customer already cancelled it, and clicks "reject". `GET /orders/:id` therefore returns the version as
+`ETag: "3"`, and the client may send it back as `If-Match: "3"`. If the order has moved on the answer is
+412 before any decision is made. This is plain HTTP (RFC 9110 conditional requests): no custom field, no
+custom status, and proxies and caches already understand it. An unparseable `If-Match` is a 400, because a
+precondition we silently ignore is worse than none: the client believes it is protected.
+
+### Expand, backfill, contract, with the locks in mind
+`ALTER TABLE orders ADD COLUMN version INTEGER NOT NULL DEFAULT 0` looks like one harmless line. On a large
+live table it is not: NOT NULL without a catalog default forces a rewrite under ACCESS EXCLUSIVE, and
+nothing reads or writes orders until it finishes. The safe shape is three steps, each deployable on its own.
+Expand: add the column nullable with a default (since PostgreSQL 11 the default lives in the catalog, so no
+rewrite; new rows get 0, old rows read NULL, code must tolerate both). Backfill: update old rows, in batches
+by primary-key range when the table is big, each batch its own transaction. Contract: forbid NULL. Even that
+last step has a trap: `SET NOT NULL` scans the table under an exclusive lock. The trick is a `CHECK (version
+IS NOT NULL) NOT VALID` (instant), then `VALIDATE CONSTRAINT` (scans under SHARE UPDATE EXCLUSIVE, which
+blocks neither reads nor writes), then `SET NOT NULL` (PostgreSQL 12+ sees the validated CHECK and skips the
+scan), then drop the CHECK. The three files live in `services/order-service/prisma/migrations/`;
+`pnpm db:check` proves the final state equals `schema.prisma`.
+
+### A strong ETag does not survive gzip
+The service sends `ETag: "1"`. Through nginx the client receives `ETag: W/"1"`. Not a bug: nginx
+compresses the JSON, the bytes on the wire are no longer the bytes the service produced, and RFC 9110 says a
+strong validator promises byte equality, so nginx honestly downgrades it to weak. The RFC also says
+`If-Match` uses strong comparison, under which a weak tag never matches, which would make the feature
+unusable behind any compressing proxy. FoodFlow's `parseIfMatch` therefore compares the VERSION inside the
+tag and ignores the `W/` marker: the validator means "same version of the order", not "same bytes", and
+that is what the client is really asserting. A documented, deliberate deviation. Found only because the
+end-to-end drill runs through nginx and the unit tests do not.
+
 *(entries continue as we build)*

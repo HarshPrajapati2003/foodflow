@@ -105,16 +105,25 @@ export class OrderRepository {
   }
 
   /**
-   * Compare-and-set, the same move as restaurant status (4.2): the UPDATE
-   * names the state we believe the order is in. Zero rows means someone
-   * else moved it first; the caller re-reads and re-decides. The history row
-   * is written in the same transaction, so audit and state cannot disagree.
+   * Optimistic lock (5.3). The UPDATE names the row AS THE CALLER READ IT:
+   * (id, status, version). Zero rows means someone else wrote the row first,
+   * whatever they changed; the caller re-reads and re-decides. Every
+   * successful write bumps `version`, so two writers can never both believe
+   * they won. Compare-and-set on status alone (5.1) caught concurrent STATUS
+   * changes only; the version catches every write, including the ones 5.4
+   * adds (payment id, partner id) that leave the status untouched. The
+   * history row is written in the same transaction, so audit and state
+   * cannot disagree.
    */
-  transition(id: string, from: OrderStatus, to: OrderStatus, actor: { id: string | null; role: string }, reason?: string): Promise<OrderRecord> {
+  transition(id: string, expected: { status: OrderStatus; version: number }, to: OrderStatus, actor: { id: string | null; role: string }, reason?: string): Promise<OrderRecord> {
+    const { status: from, version } = expected;
     return this.db.$transaction(async (tx) => {
-      const { count } = await tx.order.updateMany({ where: { id, status: from }, data: { status: to } });
+      const { count } = await tx.order.updateMany({
+        where: { id, status: from, version },
+        data: { status: to, version: { increment: 1 } },
+      });
       if (count === 0) {
-        throw new ConflictError("ORDER_STATUS_CHANGED", "The order changed while you were looking at it; refresh and try again", { expected: from });
+        throw new ConflictError("ORDER_MODIFIED", "The order changed while you were looking at it; refresh and try again", { expectedStatus: from, expectedVersion: version });
       }
       await tx.orderStatusHistory.create({
         data: { orderId: id, from, to, actorId: actor.id, actorRole: actor.role, reason: reason ?? null },

@@ -117,6 +117,12 @@ which); 5.1 uses CREATED and customer cancel (compare-and-set + history row). Sy
 on retry. The first outcome is stored in `order_db.idempotency_keys` (completed inside the order's own
 transaction) and replayed with `Idempotency-Replayed: true`; same key with a different body is 422
 `IDEMPOTENCY_KEY_REUSED`; a duplicate still in flight is 409 with `Retry-After`; keys expire after 24 h.
+
+Orders carry a `version` (Phase 5.3): every write is a compare-and-set on `(id, status, version)` and bumps it, so
+a concurrent write is 409 `ORDER_MODIFIED` instead of a lost update. `GET /orders/:id` returns it as `ETag: "<n>"`;
+send it back as `If-Match` on `POST /orders/:id/cancel` to get 412 `PRECONDITION_FAILED` if the order changed
+since you looked. The column was added as three migrations (expand, backfill, contract) to practise a zero-downtime
+schema change.
 Schema changes (Phase 4.6) are forward-only Prisma migrations committed next to the code, applied by a job
 (`docker compose run --rm migrate`, image in [infrastructure/migrate/](infrastructure/migrate/)) before the
 new version starts, and checked for drift with `pnpm db:check`; see ADR-027 for the expand/contract rules.

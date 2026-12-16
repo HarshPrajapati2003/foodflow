@@ -313,3 +313,44 @@ describe("Idempotency-Key on POST /orders (5.2)", () => {
     expect(await keyRows()).toHaveLength(1);
   });
 });
+
+describe("ETag / If-Match on orders (5.3 optimistic locking over HTTP)", () => {
+  const place = async () => {
+    const res = await request(app).post("/orders").set(idem()).set(as(alice)).send({ addressId: home });
+    expect(res.status).toBe(201);
+    expect(res.headers["etag"]).toBe('"0"');
+    return res.body.data.order.id as string;
+  };
+
+  it("GET returns the version as a strong ETag; a matching If-Match cancels and returns the new one", async () => {
+    const id = await place();
+    const got = await request(app).get(`/orders/${id}`).set(as(alice));
+    expect(got.headers["etag"]).toBe('"0"');
+    expect(got.body.data.order.version).toBe(0);
+
+    const cancelled = await request(app).post(`/orders/${id}/cancel`).set(as(alice)).set("If-Match", got.headers["etag"]!).send({});
+    expect(cancelled.status).toBe(200);
+    expect(cancelled.headers["etag"]).toBe('"1"');
+    expect(cancelled.body.data.order).toMatchObject({ status: "CANCELLED", version: 1 });
+  });
+
+  it("a stale If-Match is 412 before any decision; garbage is 400; * matches anything; no header means no precondition", async () => {
+    const id = await place();
+    const stale = await request(app).post(`/orders/${id}/cancel`).set(as(alice)).set("If-Match", '"7"').send({});
+    expect(stale.status).toBe(412);
+    expect(stale.body.error).toMatchObject({ code: "PRECONDITION_FAILED", details: { currentVersion: 0 } });
+    expect((await request(app).get(`/orders/${id}`).set(as(alice))).body.data.order.status).toBe("CREATED");
+
+    const garbage = await request(app).post(`/orders/${id}/cancel`).set(as(alice)).set("If-Match", "v0").send({});
+    expect(garbage.status).toBe(400);
+    expect(garbage.body.error.code).toBe("INVALID_IF_MATCH");
+
+    const weakList = await request(app).post(`/orders/${id}/cancel`).set(as(alice)).set("If-Match", 'W/"3", "0"').send({});
+    expect(weakList.status).toBe(200);
+
+    const other = await place();
+    expect((await request(app).post(`/orders/${other}/cancel`).set(as(alice)).set("If-Match", "*").send({})).status).toBe(200);
+    const third = await place();
+    expect((await request(app).post(`/orders/${third}/cancel`).set(as(alice)).send({})).status).toBe(200);
+  });
+});

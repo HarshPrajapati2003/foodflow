@@ -2,7 +2,7 @@ import { Router } from "express";
 import { requireRole, requireUser, validate } from "@foodflow/common";
 import { idempotent, type IdempotencyStore, leaseOf } from "../idempotency/idempotency.js";
 import type { OrderRecord } from "./order-repository.js";
-import type { OrderService } from "./order-service.js";
+import { etagOf, type OrderService, parseIfMatch } from "./order-service.js";
 import { type CancelInput, cancelSchema, type CreateOrderInput, createOrderSchema, idParams, type ListQuery, listQuery } from "./schemas.js";
 
 /** The one place that knows what a successful checkout looks like on the wire; stored with the key and replayed. */
@@ -32,6 +32,7 @@ export function orderRouter(service: OrderService, idempotency: IdempotencyStore
     req.log.info({ orderId: order.id, restaurantId: order.restaurantId, totalMinor: order.totalMinor, lines: order.items.length }, "order placed");
     noStore(res);
     const { status, body } = checkoutResponse(order);
+    res.set("ETag", etagOf(order.version));
     res.status(status).json(body);
   });
 
@@ -41,17 +42,22 @@ export function orderRouter(service: OrderService, idempotency: IdempotencyStore
     res.json({ data: { orders: page.items }, meta: { nextCursor: page.nextCursor } });
   });
 
+  // The ETag is the order's version (5.3). A client that wants "cancel the
+  // order AS I SAW IT" sends it back as If-Match and gets 412 if it is stale.
   router.get("/:id", validate({ params: idParams }), async (req, res) => {
     const { id } = req.validated?.params as { id: string };
+    const order = await service.get(id, req.user!);
     noStore(res);
-    res.json({ data: { order: await service.get(id, req.user!) } });
+    res.set("ETag", etagOf(order.version));
+    res.json({ data: { order } });
   });
 
   router.post("/:id/cancel", validate({ params: idParams, body: cancelSchema }), async (req, res) => {
     const { id } = req.validated?.params as { id: string };
-    const order = await service.cancel(id, req.user!, (req.validated?.body ?? {}) as CancelInput);
-    req.log.info({ orderId: id, status: order.status }, "order cancelled");
+    const order = await service.cancel(id, req.user!, (req.validated?.body ?? {}) as CancelInput, parseIfMatch(req.get("If-Match")));
+    req.log.info({ orderId: id, status: order.status, version: order.version }, "order cancelled");
     noStore(res);
+    res.set("ETag", etagOf(order.version));
     res.json({ data: { order } });
   });
 

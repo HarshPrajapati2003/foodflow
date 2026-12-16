@@ -67,14 +67,26 @@ describe("OrderRepository", () => {
   it("compare-and-set: of N concurrent cancels exactly one wins and one history row is written", async () => {
     const { id } = await repo.create(input());
     const results = await Promise.allSettled(
-      Array.from({ length: 6 }, () => repo.transition(id, "CREATED", "CANCELLED", { id: customer.id, role: "CUSTOMER" }, "race")),
+      Array.from({ length: 6 }, () => repo.transition(id, { status: "CREATED", version: 0 }, "CANCELLED", { id: customer.id, role: "CUSTOMER" }, "race")),
     );
     expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
     const losers = results.filter((r): r is PromiseRejectedResult => r.status === "rejected");
     expect(losers).toHaveLength(5);
-    for (const l of losers) expect(l.reason).toMatchObject({ statusCode: 409, code: "ORDER_STATUS_CHANGED" });
+    for (const l of losers) expect(l.reason).toMatchObject({ statusCode: 409, code: "ORDER_MODIFIED" });
     const after = await repo.findForViewer(id, customer);
     expect(after?.status).toBe("CANCELLED");
+    expect(after?.version).toBe(1);
     expect(after?.history).toHaveLength(2);
+  });
+
+  it("optimistic lock: a stale version loses even when the status still matches", async () => {
+    const { id } = await repo.create(input());
+    // Some other write bumped the version without touching the status (what 5.4 does when it stores a payment id).
+    await db.order.update({ where: { id }, data: { version: { increment: 1 } } });
+    await expect(repo.transition(id, { status: "CREATED", version: 0 }, "CANCELLED", { id: customer.id, role: "CUSTOMER" }))
+      .rejects.toMatchObject({ statusCode: 409, code: "ORDER_MODIFIED", details: { expectedStatus: "CREATED", expectedVersion: 0 } });
+    const fresh = await repo.transition(id, { status: "CREATED", version: 1 }, "CANCELLED", { id: customer.id, role: "CUSTOMER" });
+    expect(fresh.version).toBe(2);
+    expect(fresh.status).toBe("CANCELLED");
   });
 });
