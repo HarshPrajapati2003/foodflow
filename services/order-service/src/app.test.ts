@@ -8,7 +8,7 @@ import { IdempotencyRepository } from "./idempotency/idempotency-repository.js";
 import { OrderRepository } from "./orders/order-repository.js";
 import { OrderService } from "./orders/order-service.js";
 import { createDb } from "./db.js";
-import type { AddressClient, AddressSnapshot, CartClient, CartSnapshot, ItemClient, ItemSummary, RestaurantClient, RestaurantSummary } from "./dependencies/clients.js";
+import type { AddressClient, AddressSnapshot, CartClient, CartSnapshot, ItemClient, ItemSummary, PaymentClient, RefundOutcome, RestaurantClient, RestaurantSummary } from "./dependencies/clients.js";
 
 // HTTP-level test: real app, real order_test_db, FAKES for the four upstreams.
 const logger = createLogger({ serviceName: "order-service-test", pretty: false, level: "silent" });
@@ -37,6 +37,8 @@ const fakes = {
     [naan]: { id: naan, restaurantId: r1, name: "Naan", priceMinor: 4000, currency: "INR", isAvailable: false } as ItemSummary,
   } as Record<string, ItemSummary>,
   itemsDown: false,
+  /** payment-service's answer to a refund: REFUNDED, FAILED (no charge), "unsettled" (ask later), or "down". */
+  payments: { mode: "REFUNDED" as "REFUNDED" | "FAILED" | "unsettled" | "down", calls: [] as string[] },
 };
 const address: AddressSnapshot = { id: home, label: "Home", line1: "12 Lake View", line2: null, city: "Pune", postalCode: "411001", country: "IN", latitude: null, longitude: null };
 
@@ -47,6 +49,16 @@ const cart: CartClient = {
 const addresses: AddressClient = { async find(userId, id) { return userId === alice && id === home ? address : null; } };
 const restaurants: RestaurantClient = { async find(id) { return fakes.restaurants[id as keyof typeof fakes.restaurants] ?? null; } };
 const items: ItemClient = { async find(id) { if (fakes.itemsDown) throw new ServiceUnavailableError("menu-service"); return fakes.items[id] ?? null; } };
+const payments: PaymentClient = {
+  async refund(paymentId): Promise<RefundOutcome | null> {
+    fakes.payments.calls.push(paymentId);
+    const { mode } = fakes.payments;
+    if (mode === "down") throw new ServiceUnavailableError("payment-service");
+    if (mode === "unsettled") return null;
+    return { id: paymentId, status: mode, refundRef: mode === "REFUNDED" ? `re_fake_${paymentId.slice(-6)}` : null, amountMinor: 28700, currency: "INR" };
+  },
+};
+const clients = { cart, addresses, restaurants, items, payments };
 
 const fullCart = (): CartSnapshot => ({
   restaurantId: r1, currency: "INR",
@@ -54,13 +66,14 @@ const fullCart = (): CartSnapshot => ({
 });
 
 beforeAll(() => {
-  app = createApp({ logger, db, clients: { cart, addresses, restaurants, items }, deliveryFeeMinor: 3000, idempotency: { ttlMs: 60_000, leaseMs: 5_000 } });
+  app = createApp({ logger, db, clients, deliveryFeeMinor: 3000, idempotency: { ttlMs: 60_000, leaseMs: 5_000 } });
 });
 beforeEach(async () => {
   await db.order.deleteMany();
   await db.idempotencyKey.deleteMany();
   fakes.cart = { snapshot: fullCart(), cleared: [], clearFails: false };
   fakes.itemsDown = false;
+  fakes.payments = { mode: "REFUNDED", calls: [] };
   fakes.items[dal]!.priceMinor = 9900;
   fakes.restaurants[r1].status = "ACTIVE";
 });
@@ -423,14 +436,17 @@ describe("internal order endpoints for payment-service (5.4)", () => {
     expect((await request(app).post(`/internal/orders/${fresh}/payment`).send({ paymentId, status: "PAID" })).status).toBe(400);
   });
 
-  it("money arriving after the customer cancelled is a 409, not a silent success (a refund is born here, 5.6)", async () => {
+  it("money arriving after the customer cancelled is a 409, not a silent success; the order waits in REFUND_PENDING (5.6)", async () => {
+    fakes.payments.mode = "unsettled"; // the PSP is still deciding when the customer cancels
     const id = await place();
     await report(id, "PENDING");
-    expect((await request(app).post(`/orders/${id}/cancel`).set(as(alice)).send({})).status).toBe(200);
+    const cancelled = await request(app).post(`/orders/${id}/cancel`).set(as(alice)).send({});
+    expect(cancelled.status).toBe(200);
+    expect(cancelled.body.data.order.status).toBe("REFUND_PENDING");
     const late = await report(id, "SUCCEEDED");
     expect(late.status).toBe(409);
-    expect(late.body.error.details).toEqual({ from: "CANCELLED", to: "PAID" });
-    expect((await request(app).get(`/orders/${id}`).set(as(alice))).body.data.order).toMatchObject({ status: "CANCELLED", paymentId });
+    expect(late.body.error.details).toEqual({ from: "REFUND_PENDING", to: "PAID" });
+    expect((await request(app).get(`/orders/${id}`).set(as(alice))).body.data.order).toMatchObject({ status: "REFUND_PENDING", paymentId });
   });
 });
 
@@ -492,8 +508,8 @@ describe("restaurant owner: queue, accept, reject, acceptance timeout (5.5)", ()
 
     const other = await paid();
     const rejected = await request(app).post(`/orders/${other}/reject`).set(owner).send({ reason: "out of paneer" });
-    expect(rejected.body.data.order).toMatchObject({ status: "REJECTED" });
-    expect(rejected.body.data.order.history.at(-1)).toMatchObject({ to: "REJECTED", reason: "out of paneer" });
+    expect(rejected.body.data.order).toMatchObject({ status: "REFUNDED" }); // the rejection, then its compensation (5.6)
+    expect(rejected.body.data.order.history.at(-3)).toMatchObject({ to: "REJECTED", actorId: bob, reason: "out of paneer" });
     const unpaid = await place();
     expect((await request(app).post(`/orders/${unpaid}/accept`).set(owner).send({})).body.error.details).toEqual({ from: "CREATED", to: "ACCEPTED" });
     expect((await request(app).post(`/orders/${other}/accept`).set(owner).send({ reason: "" })).status).toBe(400);
@@ -508,13 +524,97 @@ describe("restaurant owner: queue, accept, reject, acceptance timeout (5.5)", ()
     await db.order.update({ where: { id: forgotten }, data: { updatedAt: long } });
     await db.order.update({ where: { id: acceptedLate }, data: { updatedAt: long } });
 
-    const service = new OrderService(new OrderRepository(db), { cart, addresses, restaurants, items }, { deliveryFeeMinor: 3000 }, logger);
+    const service = new OrderService(new OrderRepository(db), clients, { deliveryFeeMinor: 3000 }, logger);
     expect(await service.rejectUnaccepted(new Date(Date.now() - 10 * 60_000))).toBe(1);
     const after = (await request(app).get(`/orders/${forgotten}`).set(as(alice))).body.data.order;
-    expect(after.status).toBe("REJECTED");
-    expect(after.history.at(-1)).toMatchObject({ from: "PAID", to: "REJECTED", actorRole: "SYSTEM", actorId: null, reason: "not accepted within the acceptance window" });
+    expect(after.status).toBe("REFUNDED"); // rejected, then refunded in the same sweep (5.6)
+    expect(after.history.at(-3)).toMatchObject({ from: "PAID", to: "REJECTED", actorRole: "SYSTEM", actorId: null, reason: "not accepted within the acceptance window" });
     expect((await request(app).get(`/orders/${fresh}`).set(as(alice))).body.data.order.status).toBe("PAID");
     expect((await request(app).get(`/orders/${acceptedLate}`).set(as(alice))).body.data.order.status).toBe("ACCEPTED");
     expect(await service.rejectUnaccepted(new Date(Date.now() - 10 * 60_000))).toBe(0); // nothing left to reject
+  });
+});
+
+describe("compensation: the refund after a reject or a cancel (5.6)", () => {
+  const owner = as(bob, "RESTAURANT_OWNER");
+  const paymentOf = (id: string) => `0193e9c0-0000-7000-8000-${id.slice(-12)}`;
+  const place = async () => (await request(app).post("/orders").set(idem()).set(as(alice)).send({ addressId: home })).body.data.order.id as string;
+  const paid = async () => {
+    const id = await place();
+    for (const status of ["PENDING", "SUCCEEDED"]) await request(app).post(`/internal/orders/${id}/payment`).send({ paymentId: paymentOf(id), status });
+    return id;
+  };
+  const read = async (id: string) => (await request(app).get(`/orders/${id}`).set(as(alice))).body.data.order;
+  const trail = (order: { history: Array<{ from: string | null; to: string; actorRole: string; reason: string }> }) => order.history.map((h) => `${h.to}:${h.actorRole}`);
+  const service = () => new OrderService(new OrderRepository(db), clients, { deliveryFeeMinor: 3000 }, logger);
+
+  it("a rejected PAID order is refunded in the same request: REJECTED -> REFUND_PENDING -> REFUNDED, all by SYSTEM, one refund asked", async () => {
+    const id = await paid();
+    const res = await request(app).post(`/orders/${id}/reject`).set(owner).send({ reason: "kitchen closed" });
+    expect(res.status).toBe(200);
+    expect(res.body.data.order).toMatchObject({ status: "REFUNDED", version: 5 });
+    expect(res.headers["etag"]).toBe('"5"');
+    expect(trail(res.body.data.order)).toEqual(["CREATED:CUSTOMER", "PAYMENT_PENDING:SYSTEM", "PAID:SYSTEM", "REJECTED:RESTAURANT_OWNER", "REFUND_PENDING:SYSTEM", "REFUNDED:SYSTEM"]);
+    expect(res.body.data.order.history.at(-1).reason).toBe(`refunded 28700 INR (re_fake_${paymentOf(id).slice(-6)})`);
+    expect(fakes.payments.calls).toEqual([paymentOf(id)]);
+    // Nothing left for the sweep, and compensate() on a REFUNDED order is a no-op.
+    expect(await service().settleRefunds()).toEqual({ refunded: 0, pending: 0 });
+    expect((await service().compensate(id, { requestId: "t" })).version).toBe(5);
+    expect(fakes.payments.calls).toHaveLength(1);
+  });
+
+  it("a customer cancelling after payment is refunded; cancelling before any payment is just CANCELLED", async () => {
+    const afterPay = await paid();
+    await request(app).post(`/orders/${afterPay}/accept`).set(owner).send({});
+    const cancelled = await request(app).post(`/orders/${afterPay}/cancel`).set(as(alice)).send({ reason: "changed my mind" });
+    expect(cancelled.body.data.order.status).toBe("REFUNDED");
+    expect(trail(cancelled.body.data.order).slice(-3)).toEqual(["CANCELLED:CUSTOMER", "REFUND_PENDING:SYSTEM", "REFUNDED:SYSTEM"]);
+
+    const beforePay = await place();
+    const plain = await request(app).post(`/orders/${beforePay}/cancel`).set(as(alice)).send({});
+    expect(plain.body.data.order).toMatchObject({ status: "CANCELLED", paymentId: null, version: 1 });
+    expect(fakes.payments.calls).toEqual([paymentOf(afterPay)]);
+  });
+
+  it("payment-service down: the order waits in REFUND_PENDING with the intent on record; the sweep finishes it later", async () => {
+    fakes.payments.mode = "down";
+    const id = await paid();
+    const res = await request(app).post(`/orders/${id}/reject`).set(owner).send({});
+    expect(res.status).toBe(200); // the owner's decision never fails because of the PSP side
+    expect(res.body.data.order.status).toBe("REFUND_PENDING");
+    expect(await service().settleRefunds()).toEqual({ refunded: 0, pending: 1 });
+    expect((await read(id)).status).toBe("REFUND_PENDING");
+
+    fakes.payments.mode = "REFUNDED";
+    expect(await service().settleRefunds()).toEqual({ refunded: 1, pending: 0 });
+    const after = await read(id);
+    expect(after).toMatchObject({ status: "REFUNDED", version: 5 });
+    expect(trail(after).slice(-2)).toEqual(["REFUND_PENDING:SYSTEM", "REFUNDED:SYSTEM"]);
+    expect(fakes.payments.calls).toEqual([paymentOf(id), paymentOf(id), paymentOf(id)]); // inline, sweep (down), sweep (ok)
+  });
+
+  it("an unsettled payment is asked again until it settles; a charge that never succeeded closes as 'nothing to refund'", async () => {
+    fakes.payments.mode = "unsettled";
+    const id = await place();
+    await request(app).post(`/internal/orders/${id}/payment`).send({ paymentId: paymentOf(id), status: "PENDING" });
+    const cancelled = await request(app).post(`/orders/${id}/cancel`).set(as(alice)).send({});
+    expect(cancelled.body.data.order.status).toBe("REFUND_PENDING");
+    expect(await service().settleRefunds()).toEqual({ refunded: 0, pending: 1 });
+
+    fakes.payments.mode = "FAILED"; // the PSP declined after all: no money ever moved
+    expect(await service().settleRefunds()).toEqual({ refunded: 1, pending: 0 });
+    const after = await read(id);
+    expect(after.status).toBe("REFUNDED");
+    expect(after.history.at(-1).reason).toBe("nothing to refund: the charge never succeeded");
+  });
+
+  it("the sweep also picks up a rejection whose intent was never recorded (crash between the two writes, or a pre-5.6 row)", async () => {
+    const id = await paid();
+    // Simulate 5.5-era data: REJECTED with a payment attached and no REFUND_PENDING row.
+    await db.order.update({ where: { id }, data: { status: "REJECTED", version: { increment: 1 } } });
+    expect(await service().settleRefunds()).toEqual({ refunded: 1, pending: 0 });
+    const after = await read(id);
+    expect(after.status).toBe("REFUNDED");
+    expect(trail(after).slice(-2)).toEqual(["REFUND_PENDING:SYSTEM", "REFUNDED:SYSTEM"]);
   });
 });

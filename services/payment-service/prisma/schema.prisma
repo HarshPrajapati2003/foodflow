@@ -16,11 +16,13 @@ datasource db {
 
 // INITIATED: we have a row and may or may not have asked the PSP yet (a crash
 // leaves it here; the next attempt resumes). SUCCEEDED / FAILED: the PSP gave
-// an answer, recorded by compare-and-set. Refunds (5.6) add states here.
+// an answer, recorded by compare-and-set. REFUNDED (5.6): the money went back,
+// the saga's compensation; only a SUCCEEDED payment can get there.
 enum PaymentStatus {
   INITIATED
   SUCCEEDED
   FAILED
+  REFUNDED
 }
 
 model Payment {
@@ -38,6 +40,9 @@ model Payment {
   providerRef     String?       @map("provider_ref") @db.VarChar(64)
   failureCode     String?       @map("failure_code") @db.VarChar(40)
   failureMessage  String?       @map("failure_message") @db.VarChar(200)
+  // The PSP's id for the refund (5.6), and when it was recorded.
+  refundRef       String?       @map("refund_ref") @db.VarChar(64)
+  refundedAt      DateTime?     @map("refunded_at") @db.Timestamptz(3)
   // When order-service acknowledged the outcome. NULL on a settled payment means
   // the order does not know yet (it was down, or it refused): the rows a
   // reconciliation job, and 5.6's refunds, will look for.

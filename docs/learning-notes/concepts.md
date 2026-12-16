@@ -1165,4 +1165,60 @@ the calls between services with events written in the same transaction as the st
 at least once by handlers that are already idempotent by state. The handlers do not change; what changes
 is that no request waits for them.
 
+## Phase 5.6: Compensation (the refund)
+
+### A compensation is a forward action, not a rollback
+A database transaction can be rolled back because nothing outside it has seen the writes. A charge at
+a PSP has been seen by the bank. There is no undo; there is a second, opposite transaction, the refund,
+with its own reference (`re_mock_...` next to `ch_mock_...`). So the order does not "go back" to anything:
+it goes FORWARD through REFUND_PENDING to REFUNDED, and its history keeps the charge, the rejection and
+the refund as three facts. That is what a saga's compensating action is: a new step that semantically
+undoes an earlier one, recorded as a step.
+
+### Intent before action: why REFUND_PENDING exists
+Compensation has two writes with a network call between them: (1) "this order is owed a refund", (2) the
+refund call, (3) "the refund happened". If only (3) were written, a crash between (2) and (3) would leave
+an order that looks REJECTED and a payment that is REFUNDED, with nothing anywhere saying the two should
+be reconciled. Writing the intent first (REJECTED → REFUND_PENDING) puts the debt on record BEFORE anyone
+tries to pay it. Whatever fails afterwards, a query for REFUND_PENDING finds the work. This is the same idea
+as 5.2's idempotency reservation and Phase 6's outbox: write down what you are about to do, locally, then
+do it, then write down that you did.
+
+### The retry loop is the saga's conscience
+Reject, cancel and the acceptance sweep try the refund inline, so a customer whose order was rejected sees
+REFUNDED in the same response when everything is up. The inline attempt already contains one layer of
+retry: payment-service answers 503 when the PSP ignores a refund, and `InternalClient.post` retries under
+the key within the same request, in milliseconds (`pm_card_ok_refund_flaky` shows it: attempt 1 silent,
+attempt 2 refunded, one refund at the PSP). But the inline attempt is the fast path, not the guarantee. The guarantee is the refund sweep: every 15 seconds, every order still owed money is tried again,
+until it is REFUNDED. The inline attempt is also not allowed to fail the owner's decision: the rejection
+is committed before the refund is tried, and a failure is a log line plus "the sweep will do it". The owner
+pressed reject; a PSP being slow is not their problem.
+
+### The refund's idempotency key
+The order asks `POST /internal/payments/:id/refund` with `Idempotency-Key: refund:<paymentId>`, so
+`InternalClient.post` may retry a timeout; payment-service uses the same string as the PSP's key, so the PSP
+refunds once however many times it is asked; and payment-service's own handler is idempotent BY STATE (a
+REFUNDED payment answers REFUNDED without calling anyone). Three layers, one key, one refund. Note which
+layer does what: the client's key makes a retry safe to SEND, the PSP's key makes it safe to EXECUTE, the
+by-state rule makes it safe to ANSWER.
+
+### What "nothing to refund" means
+A customer can cancel while the PSP is still deciding (PAYMENT_PENDING, payment INITIATED). The order
+cannot know whether money will move, so it records the intent and asks; payment-service answers 409
+PAYMENT_UNSETTLED, "not yet", and the sweep asks again. If the PSP then declines, the answer is a FAILED
+payment: nothing to refund, and the order closes as REFUNDED with that reason in its history. REFUNDED
+therefore means "the money question is closed", not "money moved": the history row is the ledger line.
+The alternative, a separate terminal state for "cancelled, nothing was taken", is a fair design; we chose
+fewer states and a precise reason.
+
+### The 5.4 orphan heals
+5.4 left one case with only a log line: money arriving after the customer cancelled (payment-service's
+SUCCEEDED report answered 409, "REFUND REQUIRED"). Now the cancel itself recorded the intent (the payment
+id was attached by the PENDING report, so the cancel moved the order to REFUND_PENDING), and the sweep asks
+until the payment is settled, then refunds it. The sweep's query also covers REJECTED and CANCELLED rows
+with a payment attached and no intent row, so orders decided before 5.6 shipped, and a crash between the
+two writes, are picked up as well. A compensation that can never succeed (payment-service says 404: our
+data is wrong) stays REFUND_PENDING and warns on every sweep; that is the dead-letter problem, and it gets
+a real answer with Kafka.
+
 *(entries continue as we build)*

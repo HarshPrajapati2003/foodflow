@@ -79,6 +79,7 @@ beforeEach(async () => {
   orders.afterPending = null;
   psp.stats.calls = 0;
   psp.stats.charges = 0;
+  psp.stats.refunds = 0;
 });
 afterAll(async () => {
   await db.$disconnect();
@@ -107,7 +108,7 @@ describe("POST /payments", () => {
     expect(payment.orderNotifiedAt).not.toBeNull();
     expect(orders.orders.get(order.id)).toMatchObject({ status: "PAID", paymentId: payment.id });
     expect(orders.reports).toEqual([[order.id, "PENDING"], [order.id, "SUCCEEDED"]]);
-    expect(psp.stats).toEqual({ calls: 1, charges: 1 });
+    expect(psp.stats).toEqual({ calls: 1, charges: 1, refunds: 0 });
     expect(res.headers["cache-control"]).toBe("no-store");
 
     await settle();
@@ -172,7 +173,7 @@ describe("POST /payments", () => {
     expect(retry.status).toBe(201);
     expect(retry.body.data.payment).toMatchObject({ id: paymentId, status: "SUCCEEDED" });
     expect(orders.orders.get(order.id)?.status).toBe("PAID");
-    expect(psp.stats).toEqual({ calls: 2, charges: 1 });
+    expect(psp.stats).toEqual({ calls: 2, charges: 1, refunds: 0 });
     expect(await db.payment.count()).toBe(1);
   });
 
@@ -192,7 +193,7 @@ describe("POST /payments", () => {
     expect(retry.body.data.payment).toMatchObject({ id: row.id, status: "SUCCEEDED" });
     expect(retry.body.data.payment.orderNotifiedAt).not.toBeNull();
     expect(orders.orders.get(order.id)?.status).toBe("PAID");
-    expect(psp.stats).toEqual({ calls: 1, charges: 1 }); // the retry never went near the PSP
+    expect(psp.stats).toEqual({ calls: 1, charges: 1, refunds: 0 }); // the retry never went near the PSP
     expect(orders.reports.map(([, s]) => s)).toEqual(["PENDING", "SUCCEEDED", "SUCCEEDED"]); // the retry skipped PENDING and the PSP
   });
 
@@ -231,5 +232,51 @@ describe("GET /payments/:id and GET /payments?orderId=", () => {
     expect((await request(app).get(`/payments`).query({ orderId: order.id }).set(as(bob))).body.data.payments).toEqual([]);
     expect((await request(app).get(`/payments`).set(as(alice))).status).toBe(400);
     expect((await request(app).get(`/payments/${id}`)).status).toBe(401);
+  });
+});
+
+describe("POST /internal/payments/:id/refund (5.6 compensation)", () => {
+  const refund = (id: string) => request(app).post(`/internal/payments/${id}/refund`).send({});
+
+  it("refunds a SUCCEEDED payment once at the PSP and answers the same thing forever after", async () => {
+    const order = orders.add();
+    const id = (await pay(order.id)).body.data.payment.id as string;
+    const first = await refund(id);
+    expect(first.status).toBe(200);
+    expect(first.body.data.payment).toMatchObject({ id, status: "REFUNDED", version: 3 });
+    expect(first.body.data.payment.refundRef).toMatch(/^re_mock_/);
+    expect(first.body.data.payment.refundedAt).not.toBeNull();
+    const again = await refund(id);
+    expect(again.body.data.payment).toMatchObject({ status: "REFUNDED", version: 3, refundRef: first.body.data.payment.refundRef });
+    expect(psp.stats.refunds).toBe(1);
+    expect((await request(app).get(`/payments/${id}`).set(as(alice))).body.data.payment.status).toBe("REFUNDED");
+  });
+
+  it("nothing to refund on FAILED (answer: the payment as is), not yet on INITIATED (409), unknown is 404", async () => {
+    const declined = orders.add();
+    await pay(declined.id, "pm_card_declined");
+    const failedId = (await db.payment.findUniqueOrThrow({ where: { orderId: declined.id } })).id;
+    const nothing = await refund(failedId);
+    expect(nothing.status).toBe(200);
+    expect(nothing.body.data.payment.status).toBe("FAILED");
+
+    const stuck = orders.add();
+    const unsettled = (await pay(stuck.id, "pm_psp_unavailable")).body.error.details.paymentId as string;
+    const notYet = await refund(unsettled);
+    expect(notYet.status).toBe(409);
+    expect(notYet.body.error.code).toBe("PAYMENT_UNSETTLED");
+    expect((await refund(randomUUID())).status).toBe(404);
+    expect(psp.stats.refunds).toBe(0);
+  });
+
+  it("a PSP that does not answer the refund is 503 and the payment stays SUCCEEDED; the retry refunds once", async () => {
+    const order = orders.add();
+    const id = (await pay(order.id, "pm_card_ok_refund_flaky")).body.data.payment.id as string;
+    const first = await refund(id);
+    expect(first.status).toBe(503);
+    expect(first.body.error.code).toBe("PSP_UNAVAILABLE");
+    expect((await db.payment.findUniqueOrThrow({ where: { id } })).status).toBe("SUCCEEDED");
+    expect((await refund(id)).body.data.payment.status).toBe("REFUNDED");
+    expect(psp.stats.refunds).toBe(1);
   });
 });

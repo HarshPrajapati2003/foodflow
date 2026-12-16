@@ -4,7 +4,7 @@ import { createLogger, type Logger } from "@foodflow/logger";
 import { createApp } from "./app.js";
 import { type Env, loadConfig } from "./config.js";
 import { createDb, pingDb } from "./db.js";
-import { HttpAddressClient, HttpCartClient, HttpItemClient, HttpRestaurantClient } from "./dependencies/clients.js";
+import { HttpAddressClient, HttpCartClient, HttpItemClient, HttpPaymentClient, HttpRestaurantClient } from "./dependencies/clients.js";
 import { IdempotencyRepository } from "./idempotency/idempotency-repository.js";
 import { OrderRepository } from "./orders/order-repository.js";
 import { OrderService } from "./orders/order-service.js";
@@ -34,6 +34,7 @@ function main(): void {
     addresses: new HttpAddressClient(internal(env, logger, "user-service", env.USER_SERVICE_URL)),
     restaurants: new HttpRestaurantClient(internal(env, logger, "restaurant-service", env.RESTAURANT_SERVICE_URL)),
     items: new HttpItemClient(internal(env, logger, "menu-service", env.MENU_SERVICE_URL)),
+    payments: new HttpPaymentClient(internal(env, logger, "payment-service", env.PAYMENT_SERVICE_URL)),
   };
   const service = new OrderService(new OrderRepository(db), clients, { deliveryFeeMinor: env.DELIVERY_FEE_MINOR }, logger);
 
@@ -50,7 +51,7 @@ function main(): void {
         if (state.shuttingDown) throw new Error("shutting down");
       },
       database: () => pingDb(db),
-      // The four upstreams are NOT readiness checks: an open circuit to menu-service
+      // The five upstreams are NOT readiness checks: an open circuit to menu-service
       // must not take order reads and cancels offline with it (see concepts, 4.5).
     },
   });
@@ -89,6 +90,21 @@ function main(): void {
       .catch((err: unknown) => logger.warn({ err }, "acceptance sweep failed"));
   }, env.ACCEPT_SWEEP_INTERVAL_MS);
   acceptance.unref();
+
+  // The refund sweep (5.6): the compensation's guarantee. Reject, cancel and
+  // the acceptance sweep try the refund inline; whatever did not finish
+  // (payment-service down, PSP silent, charge still unsettled, a crash
+  // between the two writes) is picked up here until it is REFUNDED. Same
+  // multi-instance caveat: harmless repeats, Phase 11 makes it one job.
+  const refunds = setInterval(() => {
+    service
+      .settleRefunds()
+      .then(({ refunded, pending }) => {
+        if (refunded > 0 || pending > 0) logger.info({ refunded, pending }, "refund sweep");
+      })
+      .catch((err: unknown) => logger.warn({ err }, "refund sweep failed"));
+  }, env.REFUND_SWEEP_INTERVAL_MS);
+  refunds.unref();
 
   const shutdown = (signal: NodeJS.Signals): void => {
     if (state.shuttingDown) return;

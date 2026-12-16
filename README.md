@@ -143,6 +143,16 @@ orders nobody decided on within `ACCEPT_TIMEOUT_SECONDS` (90 s in compose, minut
 a saga's timeout for a participant that may never answer. With that, place → pay → accept runs end to end,
 synchronously, and its failure modes are listed in the learning notes; three of them end in "refund owed",
 which is Phase 5.6.
+
+Compensation (Phase 5.6) closes those three: payment-service refunds through the provider
+(`POST /internal/payments/:id/refund`, idempotent by state, PSP key `refund:<paymentId>`, status `REFUNDED`
+with the refund reference), and order-service moves a rejected or cancelled-after-payment order through
+`REFUND_PENDING` (the intent, written first) to `REFUNDED` (the outcome, with the amount and reference in its
+history). Reject, cancel and the acceptance sweep try it inline and never fail because of it; a refund sweep
+(`REFUND_SWEEP_INTERVAL_MS`) retries every order still owed money until it is done. Try: reject a paid order
+and read it back (REFUNDED in the same response); pay with `pm_card_ok_refund_flaky` and reject (the PSP ignores the
+first refund attempt, payment-service answers 503, the keyed retry inside the same request gets the second: see both
+logs); `docker compose stop payment-service`, reject (REFUND_PENDING), `start`, watch the sweep finish it.
 Schema changes (Phase 4.6) are forward-only Prisma migrations committed next to the code, applied by a job
 (`docker compose run --rm migrate`, image in [infrastructure/migrate/](infrastructure/migrate/)) before the
 new version starts, and checked for drift with `pnpm db:check`; see ADR-027 for the expand/contract rules.

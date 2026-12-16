@@ -15,6 +15,8 @@ export const envSchema = baseEnvSchema.extend({
   USER_SERVICE_URL: z.url(),
   RESTAURANT_SERVICE_URL: z.url(),
   MENU_SERVICE_URL: z.url(),
+  /** The compensation's dependency (5.6): refunds are asked of payment-service's /internal endpoint. */
+  PAYMENT_SERVICE_URL: z.url(),
   ...internal,
   /** Flat delivery fee in minor units. */
   DELIVERY_FEE_MINOR: z.coerce.number().int().min(0).max(100_000).default(3_000),
@@ -26,6 +28,8 @@ export const envSchema = baseEnvSchema.extend({
   ACCEPT_TIMEOUT_SECONDS: z.coerce.number().int().min(10).max(86_400).default(600),
   /** How often the acceptance sweep runs. */
   ACCEPT_SWEEP_INTERVAL_MS: z.coerce.number().int().min(1_000).max(3_600_000).default(15_000),
+  /** How often orders that are owed a refund are retried (5.6): those whose inline compensation did not finish. */
+  REFUND_SWEEP_INTERVAL_MS: z.coerce.number().int().min(1_000).max(3_600_000).default(15_000),
 });
 
 export type Env = z.infer<typeof envSchema>;

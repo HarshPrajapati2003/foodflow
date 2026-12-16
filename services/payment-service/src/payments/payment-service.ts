@@ -126,6 +126,36 @@ export class PaymentService {
     return payment;
   }
 
+  /**
+   * The saga's compensation (5.6): give the money back. Idempotent BY STATE,
+   * because order-service will ask again after any timeout:
+   *   SUCCEEDED  refund at the PSP (key refund:<id>, so twice is once), then REFUNDED
+   *   REFUNDED   the same answer again, no PSP call
+   *   FAILED     nothing was taken: the payment, unchanged, is the answer
+   *   INITIATED  the PSP's answer is not in yet: 409, ask again later
+   * A refund is a FORWARD action with its own ledger line, not a rollback:
+   * the charge stays recorded, the refund is recorded next to it.
+   */
+  async refund(id: string, ctx: CallContext): Promise<PaymentRecord> {
+    const payment = await this.payments.findById(id);
+    if (!payment) throw new NotFoundError("Payment", id);
+    if (payment.status === "REFUNDED" || payment.status === "FAILED") return payment;
+    if (payment.status === "INITIATED") {
+      throw new ConflictError("PAYMENT_UNSETTLED", "The provider has not answered for this payment yet; nothing to refund until it does", { paymentId: id });
+    }
+    let result;
+    try {
+      result = await this.psp.refund({ idempotencyKey: `refund:${payment.id}`, providerRef: payment.providerRef ?? "", amountMinor: payment.amountMinor, currency: payment.currency }, ctx);
+    } catch (err) {
+      if (!(err instanceof PspUnavailableError)) throw err;
+      this.logger.warn({ err, paymentId: id, requestId: ctx.requestId }, "psp did not answer the refund; still SUCCEEDED, the caller retries");
+      throw new AppError(503, "PSP_UNAVAILABLE", "The payment provider did not answer the refund; retry in a moment", { paymentId: id });
+    }
+    const refunded = await this.payments.markRefunded(payment.id, payment.version, result);
+    this.logger.info({ paymentId: id, orderId: payment.orderId, amountMinor: payment.amountMinor, refundRef: refunded.refundRef, requestId: ctx.requestId }, "payment refunded");
+    return refunded;
+  }
+
   async get(id: string, viewer: Viewer): Promise<PaymentRecord> {
     const payment = await this.payments.findForViewer(id, viewer);
     if (!payment) throw new NotFoundError("Payment", id);

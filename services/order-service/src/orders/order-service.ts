@@ -1,17 +1,24 @@
 import { AppError, type CallContext, ConflictError, NotFoundError } from "@foodflow/common";
 import type { Logger } from "@foodflow/logger";
-import type { AddressClient, CartClient, CartLine, ItemClient, RestaurantClient } from "../dependencies/clients.js";
+import type { AddressClient, CartClient, CartLine, ItemClient, PaymentClient, RestaurantClient } from "../dependencies/clients.js";
 import type { IdempotentCompletion, OrderRecord, OrderRepository, OrderSummary, Page, Viewer } from "./order-repository.js";
 import type { OrderStatus } from "../generated/prisma/client.js";
 import type { CancelInput, CreateOrderInput, DecisionInput, ListQuery, PaymentStatusInput, QueueQuery } from "./schemas.js";
 import { canTransition } from "./transitions.js";
 
-export interface CheckoutDeps {
+export interface OrderDeps {
+  /** Checkout's four questions (5.1). */
   cart: CartClient;
   addresses: AddressClient;
   restaurants: RestaurantClient;
   items: ItemClient;
+  /** The compensation's one question (5.6): can the money go back? */
+  payments: PaymentClient;
 }
+/** @deprecated name kept for readers of 5.1's notes; it is OrderDeps now. */
+export type CheckoutDeps = OrderDeps;
+
+const SYSTEM = { id: null, role: "SYSTEM" } as const;
 
 /**
  * Checkout, step by step. The cart is a HINT (what the customer saw); the
@@ -23,7 +30,7 @@ export interface CheckoutDeps {
 export class OrderService {
   constructor(
     private readonly orders: OrderRepository,
-    private readonly deps: CheckoutDeps,
+    private readonly deps: OrderDeps,
     private readonly opts: { deliveryFeeMinor: number },
     private readonly logger: Logger,
   ) {}
@@ -139,7 +146,12 @@ export class OrderService {
       throw new ConflictError("INVALID_STATUS_TRANSITION", `An order in state ${order.status} cannot be ${to.toLowerCase()}`, { from: order.status, to });
     }
     const reason = input.reason ?? (to === "ACCEPTED" ? "accepted by restaurant" : "rejected by restaurant");
-    return this.orders.transition(id, { status: order.status, version: order.version }, to, { id: owner.id, role: owner.role }, reason);
+    const decided = await this.orders.transition(id, { status: order.status, version: order.version }, to, { id: owner.id, role: owner.role }, reason);
+    // A rejected PAID order is owed its money back (5.6). Tried now, so the
+    // customer sees REFUNDED in the same response when everything is up;
+    // finished by the sweep when it is not. The rejection itself is already
+    // committed either way: the owner's decision never waits on a PSP.
+    return to === "REJECTED" ? this.compensateQuietly(id, ctx) : decided;
   }
 
   /**
@@ -156,9 +168,10 @@ export class OrderService {
     let rejected = 0;
     for (const order of stale) {
       try {
-        await this.orders.transition(order.id, { status: "PAID", version: order.version }, "REJECTED", { id: null, role: "SYSTEM" }, "not accepted within the acceptance window");
+        await this.orders.transition(order.id, { status: "PAID", version: order.version }, "REJECTED", SYSTEM, "not accepted within the acceptance window");
         rejected += 1;
         this.logger.warn({ orderId: order.id, restaurantId: order.restaurantId, paidAt: order.updatedAt }, "order auto-rejected: acceptance window elapsed");
+        await this.compensateQuietly(order.id, { requestId: `acceptance-sweep:${order.id}` });
       } catch (err) {
         if (!(err instanceof ConflictError && err.code === "ORDER_MODIFIED")) throw err;
         this.logger.info({ orderId: order.id }, "acceptance sweep skipped an order that just changed");
@@ -204,7 +217,7 @@ export class OrderService {
         throw new ConflictError("INVALID_STATUS_TRANSITION", `An order in state ${order.status} cannot move to ${target}`, { from: order.status, to: target });
       }
       try {
-        return await this.orders.transition(id, { status: order.status, version: order.version }, target, { id: null, role: "SYSTEM" }, `payment ${status.toLowerCase()}`, { paymentId });
+        return await this.orders.transition(id, { status: order.status, version: order.version }, target, SYSTEM, `payment ${status.toLowerCase()}`, { paymentId });
       } catch (err) {
         if (round >= 3 || !(err instanceof ConflictError && err.code === "ORDER_MODIFIED")) throw err;
         this.logger.info({ orderId: id, paymentId, round }, "payment status lost a write race, re-reading");
@@ -227,7 +240,98 @@ export class OrderService {
     if (!canTransition(order.status, "CANCELLED", viewer.role)) {
       throw new ConflictError("INVALID_STATUS_TRANSITION", `An order in state ${order.status} cannot be cancelled`, { from: order.status, to: "CANCELLED" });
     }
-    return this.orders.transition(id, { status: order.status, version: order.version }, "CANCELLED", { id: viewer.id, role: viewer.role }, input.reason ?? "cancelled by customer");
+    const cancelled = await this.orders.transition(id, { status: order.status, version: order.version }, "CANCELLED", { id: viewer.id, role: viewer.role }, input.reason ?? "cancelled by customer");
+    // A payment attached means money may have been taken (PAID, ACCEPTED) or
+    // may be about to be (PAYMENT_PENDING: the PSP is deciding right now).
+    // Either way the refund question is open, and only payment-service can
+    // close it (5.6). No payment attached: nothing to give back.
+    return cancelled.paymentId === null ? cancelled : this.compensateQuietly(id, ctx);
+  }
+
+  /**
+   * The saga's compensation (5.6). An order that will not be fulfilled
+   * (REJECTED by the restaurant or the timeout, CANCELLED by the customer)
+   * after money was attached gets it back. Two writes, deliberately:
+   *
+   *   1. REJECTED|CANCELLED -> REFUND_PENDING   the INTENT, recorded first, locally
+   *   2. ask payment-service                     the ACTION, over the network
+   *   3. REFUND_PENDING -> REFUNDED              the OUTCOME, recorded last
+   *
+   * If step 2 fails, or 3 never runs (crash), the order sits in
+   * REFUND_PENDING and the sweep retries from there: nothing is lost because
+   * the debt was written down before anyone tried to pay it. Step 2 is safe
+   * to repeat: payment-service refunds by state and keys the PSP call on the
+   * payment id. A refund is a FORWARD action with its own history row, not
+   * an undo: the charge, the rejection and the refund are all still there.
+   *
+   * Idempotent by state, like applyPaymentStatus: calling it on an order that
+   * owes nothing, or is already REFUNDED, changes nothing and answers the
+   * order. A lost compare-and-set means another caller (the sweep, a retry)
+   * is doing the same work; re-read and hand back whatever they produced.
+   */
+  async compensate(id: string, ctx: CallContext): Promise<OrderRecord> {
+    let order = await this.getInternal(id);
+    if ((order.status === "REJECTED" || order.status === "CANCELLED") && order.paymentId !== null) {
+      try {
+        order = await this.orders.transition(id, { status: order.status, version: order.version }, "REFUND_PENDING", SYSTEM, "refund owed: money was taken for an order that will not be fulfilled");
+      } catch (err) {
+        if (!(err instanceof ConflictError && err.code === "ORDER_MODIFIED")) throw err;
+        return this.getInternal(id);
+      }
+    }
+    if (order.status !== "REFUND_PENDING" || order.paymentId === null) return order;
+
+    const payment = await this.deps.payments.refund(order.paymentId, ctx);
+    if (payment === null) {
+      this.logger.info({ orderId: id, paymentId: order.paymentId, requestId: ctx.requestId }, "refund not possible yet: the payment is unsettled; the sweep asks again");
+      return order;
+    }
+    const reason = payment.status === "REFUNDED"
+      ? `refunded ${payment.amountMinor} ${payment.currency} (${payment.refundRef})`
+      : "nothing to refund: the charge never succeeded";
+    try {
+      const refunded = await this.orders.transition(id, { status: "REFUND_PENDING", version: order.version }, "REFUNDED", SYSTEM, reason);
+      this.logger.info({ orderId: id, paymentId: order.paymentId, paymentStatus: payment.status, refundRef: payment.refundRef, requestId: ctx.requestId }, "order refunded");
+      return refunded;
+    } catch (err) {
+      if (!(err instanceof ConflictError && err.code === "ORDER_MODIFIED")) throw err;
+      return this.getInternal(id);
+    }
+  }
+
+  /** compensate() for callers that must answer now: a failure is deferred to the sweep, never surfaced to the owner or customer. */
+  private async compensateQuietly(id: string, ctx: CallContext): Promise<OrderRecord> {
+    try {
+      return await this.compensate(id, ctx);
+    } catch (err) {
+      this.logger.warn({ err, orderId: id, requestId: ctx.requestId }, "compensation deferred: the refund sweep retries it");
+      return this.getInternal(id);
+    }
+  }
+
+  /**
+   * The refund sweep (5.6): every order still owed money gets compensate()
+   * again. This is the saga's conscience: the inline attempt is the fast
+   * path, this loop is the guarantee. It also heals what 5.4 could only log
+   * ("REFUND REQUIRED"): money that arrived after a cancel sits on a
+   * CANCELLED order with a payment attached, and that is exactly what
+   * findRefundOwed selects. Returns how many finished and how many still wait.
+   */
+  async settleRefunds(limit = 100): Promise<{ refunded: number; pending: number }> {
+    const owed = await this.orders.findRefundOwed(limit);
+    let refunded = 0;
+    let pending = 0;
+    for (const o of owed) {
+      try {
+        const after = await this.compensate(o.id, { requestId: `refund-sweep:${o.id}` });
+        if (after.status === "REFUNDED") refunded += 1;
+        else pending += 1;
+      } catch (err) {
+        pending += 1;
+        this.logger.warn({ err, orderId: o.id, paymentId: o.paymentId, since: o.updatedAt }, "refund sweep: compensation failed, retried next round");
+      }
+    }
+    return { refunded, pending };
   }
 }
 

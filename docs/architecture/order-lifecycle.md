@@ -35,12 +35,16 @@ stateDiagram-v2
   CANCELLED --> REFUND_PENDING : if money was taken
 ```
 
-Where we are (Milestone 5.5): the payment edges are live, driven synchronously (payment-service calls
+Where we are (Milestone 5.6): the payment edges are live, driven synchronously (payment-service calls
 `POST /internal/orders/:id/payment` with PENDING before charging and SUCCEEDED / FAILED after; order-service
-applies them as the SYSTEM actor, idempotent by state), and so are PAID → ACCEPTED / REJECTED by the restaurant
-owner and the acceptance timeout (SYSTEM rejects after `ACCEPT_TIMEOUT_SECONDS`). REJECTED → REFUND_PENDING and
-the refund itself are 5.6. Phase 6 replaces the calls between services with the events named on the edges above;
-the handlers stay the same.
+applies them as the SYSTEM actor, idempotent by state), so are PAID → ACCEPTED / REJECTED by the restaurant
+owner and the acceptance timeout (SYSTEM rejects after `ACCEPT_TIMEOUT_SECONDS`), and so is the compensation:
+REJECTED → REFUND_PENDING and CANCELLED → REFUND_PENDING are written by SYSTEM as the intent, order-service
+asks payment-service for the refund (`POST /internal/payments/:id/refund`), and REFUND_PENDING → REFUNDED
+records the outcome (amount and refund reference, or "nothing to refund" when the charge never succeeded).
+Whatever does not finish inline is finished by the refund sweep. Every state the diagram draws before the
+kitchen (PREPARING onwards) is now reachable. Phase 6 replaces the calls between services with the events
+named on the edges above; the handlers stay the same.
 
 Note: `PARTNER_ASSIGNED` and `PREPARING`/`READY_FOR_PICKUP` are really two parallel sub-states (kitchen progress
 and logistics progress). We model a single primary `status` for the customer plus a separate `delivery_status`

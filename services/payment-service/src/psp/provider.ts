@@ -24,6 +24,21 @@ export type ChargeResult =
   /** The PSP answered, and the answer is no. An answer: stored, replayed, final for this payment. */
   | { outcome: "declined"; code: string; message: string };
 
+/** Give the money back (5.6). Keyed like a charge: a refund repeated with the same key is one refund. */
+export interface RefundRequest {
+  /** `refund:<paymentId>`: one refund per payment, by construction. */
+  idempotencyKey: string;
+  /** The PSP's id for the original charge. */
+  providerRef: string;
+  amountMinor: number;
+  currency: string;
+}
+
+export interface RefundResult {
+  outcome: "refunded";
+  refundRef: string;
+}
+
 /** The PSP did not answer (timeout, 5xx, network). NOT an answer: the money may or may not have moved. */
 export class PspUnavailableError extends Error {
   constructor(provider: string, reason: string) {
@@ -36,4 +51,5 @@ export interface PaymentProvider {
   /** Short name recorded on every payment row (which adapter took this money). */
   readonly name: string;
   charge(request: ChargeRequest, ctx: CallContext): Promise<ChargeResult>;
+  refund(request: RefundRequest, ctx: CallContext): Promise<RefundResult>;
 }

@@ -462,6 +462,38 @@ shows up in traces). REJECTED and CANCELLED-after-PAID now exist with money take
 sweep runs per instance (harmless, each row is a CAS) until Phase 11 makes it a job. Customers may still
 cancel an ACCEPTED order; the restaurant's policy for that is a Phase 7+ rule.
 
+## ADR-033: Compensation is a forward action: intent first (REFUND_PENDING), refund by state in payment-service, a sweep as the guarantee
+
+**Status.** Accepted (Phase 5.6).
+**Context.** Three endings of the 5.5 saga leave money taken for an order nobody will cook: the owner
+rejects, the acceptance timeout rejects, the customer cancels after paying. 5.4 could only log
+"REFUND REQUIRED" when money arrived after a cancel. A refund crosses a service boundary (the payment
+row is payment-service's) and a company boundary (the PSP), so it can fail or time out at either.
+**Decision.** payment-service gains `REFUNDED` and `POST /internal/payments/:id/refund`, idempotent BY STATE:
+SUCCEEDED refunds at the PSP under the key `refund:<paymentId>` and becomes REFUNDED; REFUNDED answers the
+same again without a PSP call; FAILED answers "nothing to refund"; INITIATED answers 409 PAYMENT_UNSETTLED
+("ask again"). order-service compensates in three steps: write the intent (REJECTED|CANCELLED →
+REFUND_PENDING, SYSTEM), call the refund with that key, write the outcome (REFUND_PENDING → REFUNDED with the
+amount and refund ref in the history row; "nothing to refund" when the charge never succeeded). Reject,
+cancel and the acceptance sweep run it inline but never fail because of it (the decision is already
+committed; a failure is logged and deferred). A refund sweep retries every order still owed money: those in
+REFUND_PENDING, and REJECTED / CANCELLED rows with a payment attached (a crash between the two writes, or
+rows from before 5.6). order-service does not list payment-service in `depends_on` (compose refuses the
+cycle); both tolerate the other's absence.
+**Alternatives.** Rolling back the charge (there is no such thing once the PSP answered: a refund is a
+second, opposite transaction with its own reference). Refunding from payment-service when order-service
+answers 409 to a late success (payment-service would then be deciding the order's fate; the order is the
+saga's record). Marking REFUNDED in one write after the refund returns (a crash between the PSP call and
+the write leaves no trace of the debt; writing REFUND_PENDING first means the debt is on record before
+anyone tries to pay it). A retry queue instead of a sweep (Phase 6's Kafka gives one; the sweep is the
+version that needs nothing new).
+**Consequences.** Every rejection and paid cancel ends in REFUNDED, which means "the money question is
+closed": the history row says whether money moved. An order can be REFUNDED with "nothing to refund" (the
+PSP declined after the customer cancelled). payment-service's own "REFUND REQUIRED" log is now informational;
+the order side heals it. A refund that 404s at payment-service (our data is wrong) stays REFUND_PENDING and
+warns every sweep: a dead-letter for compensations is Phase 6/7 work. Refund policy (does a customer who
+cancels an ACCEPTED order get everything back?) is a Phase 7+ rule; today it is full.
+
 ## ADR-011: Transactional Outbox + idempotent consumers for at-least-once delivery
 
 **Context.** The dual-write problem: writing to PostgreSQL and publishing to Kafka cannot be made atomic directly.

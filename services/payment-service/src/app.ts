@@ -13,6 +13,7 @@ import {
 import type { Db } from "./db.js";
 import type { OrderClient } from "./dependencies/order-client.js";
 import { IdempotencyRepository } from "./idempotency/idempotency-repository.js";
+import { internalRouter } from "./payments/internal-router.js";
 import { PaymentRepository } from "./payments/payment-repository.js";
 import { paymentRouter } from "./payments/payment-router.js";
 import { PaymentService } from "./payments/payment-service.js";
@@ -50,6 +51,8 @@ export function createApp(deps: AppDeps): Express {
 
   const service = new PaymentService(new PaymentRepository(deps.db), deps.orders, deps.psp, deps.logger);
   app.use("/payments", paymentRouter(service, new IdempotencyRepository(deps.db, deps.idempotency)));
+  // Private-network only (no gateway route for "/internal"): order-service asks for refunds here (5.6).
+  app.use("/internal", internalRouter(service));
 
   app.use(notFoundHandler());
   app.use(errorHandler(deps.logger));

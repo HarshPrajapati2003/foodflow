@@ -1,7 +1,7 @@
 import { ConflictError, type Role } from "@foodflow/common";
 import type { Db } from "../db.js";
 import { type Payment, Prisma } from "../generated/prisma/client.js";
-import type { ChargeResult } from "../psp/provider.js";
+import type { ChargeResult, RefundResult } from "../psp/provider.js";
 
 export type PaymentRecord = Payment;
 
@@ -64,6 +64,24 @@ export class PaymentRepository {
     const row = await this.db.payment.findUniqueOrThrow({ where: { id } });
     if (count === 0 && row.status === "INITIATED") {
       throw new ConflictError("PAYMENT_MODIFIED", "The payment changed underneath this attempt", { paymentId: id, expectedVersion: version });
+    }
+    return row;
+  }
+
+  /** For internal callers (order-service asking for a refund): any payment, by id. */
+  findById(id: string): Promise<PaymentRecord | null> {
+    return this.db.payment.findUnique({ where: { id } });
+  }
+
+  /** The money went back (5.6). Compare-and-set from SUCCEEDED; a lost race re-reads, like settle(). */
+  async markRefunded(id: string, version: number, result: RefundResult): Promise<PaymentRecord> {
+    const { count } = await this.db.payment.updateMany({
+      where: { id, status: "SUCCEEDED", version },
+      data: { status: "REFUNDED", refundRef: result.refundRef, refundedAt: new Date(), version: { increment: 1 } },
+    });
+    const row = await this.db.payment.findUniqueOrThrow({ where: { id } });
+    if (count === 0 && row.status !== "REFUNDED") {
+      throw new ConflictError("PAYMENT_MODIFIED", "The payment changed underneath this refund", { paymentId: id, expectedVersion: version });
     }
     return row;
   }

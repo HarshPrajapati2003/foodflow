@@ -147,6 +147,24 @@ export class OrderRepository {
   }
 
   /**
+   * Orders owed a refund (5.6): money was attached and the order will not be
+   * fulfilled. REFUND_PENDING is the normal case (the intent was recorded,
+   * the refund did not finish); REJECTED and CANCELLED with a payment are
+   * the rarer one (the intent itself was not recorded: a crash between the
+   * two writes, or orders decided before 5.6 shipped). Every row here ends
+   * in REFUNDED, so the set drains itself. Oldest first, on the same
+   * (status, updated_at) index as the acceptance sweep.
+   */
+  findRefundOwed(limit = 100): Promise<Array<Pick<Order, "id" | "status" | "paymentId" | "version" | "updatedAt">>> {
+    return this.db.order.findMany({
+      where: { status: { in: ["REFUND_PENDING", "REJECTED", "CANCELLED"] }, paymentId: { not: null } },
+      orderBy: { updatedAt: "asc" },
+      take: limit,
+      select: { id: true, status: true, paymentId: true, version: true, updatedAt: true },
+    });
+  }
+
+  /**
    * Optimistic lock (5.3). The UPDATE names the row AS THE CALLER READ IT:
    * (id, status, version). Zero rows means someone else wrote the row first,
    * whatever they changed; the caller re-reads and re-decides. Every

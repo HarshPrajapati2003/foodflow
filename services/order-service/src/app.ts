@@ -13,7 +13,7 @@ import {
 import type { Db } from "./db.js";
 import { IdempotencyRepository } from "./idempotency/idempotency-repository.js";
 import { internalRouter } from "./orders/internal-router.js";
-import type { CheckoutDeps } from "./orders/order-service.js";
+import type { OrderDeps } from "./orders/order-service.js";
 import { OrderRepository } from "./orders/order-repository.js";
 import { orderRouter } from "./orders/order-router.js";
 import { OrderService } from "./orders/order-service.js";
@@ -21,10 +21,10 @@ import { OrderService } from "./orders/order-service.js";
 export interface AppDeps {
   logger: Logger;
   db: Db;
-  clients: CheckoutDeps;
+  clients: OrderDeps;
   deliveryFeeMinor: number;
   idempotency: IdempotencyOptions;
-  /** Supplied by server.ts so the acceptance sweep shares the instance; tests let createApp build one. */
+  /** Supplied by server.ts so the acceptance and refund sweeps share the instance; tests let createApp build one. */
   service?: OrderService;
   readinessChecks?: Record<string, HealthCheck>;
   version?: string;

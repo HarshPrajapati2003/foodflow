@@ -1,6 +1,6 @@
 import type { CallContext } from "@foodflow/common";
 import type { Logger } from "@foodflow/logger";
-import { type ChargeRequest, type ChargeResult, type PaymentProvider, PspUnavailableError } from "./provider.js";
+import { type ChargeRequest, type ChargeResult, type PaymentProvider, PspUnavailableError, type RefundRequest, type RefundResult } from "./provider.js";
 
 /**
  * A PSP that lives in the process and decides from the payment method token.
@@ -16,8 +16,9 @@ import { type ChargeRequest, type ChargeResult, type PaymentProvider, PspUnavail
 export class MockPsp implements PaymentProvider {
   readonly name = "mock";
   /** For tests and drills: how often charge() was called vs how often money actually moved. */
-  readonly stats = { calls: 0, charges: 0 };
+  readonly stats = { calls: 0, charges: 0, refunds: 0 };
   private readonly seen = new Map<string, { attempts: number; result?: ChargeResult }>();
+  private readonly refunded = new Map<string, { attempts: number; result?: RefundResult }>();
 
   constructor(private readonly logger?: Logger) {}
 
@@ -42,6 +43,30 @@ export class MockPsp implements PaymentProvider {
     this.logger?.info({ ...log, outcome: decision.outcome }, "psp charge decided");
     return decision;
   }
+  /**
+   * Refunds (5.6) follow the same two rules: idempotent on the key, and a
+   * failure to answer stores nothing. A charge taken with
+   * pm_card_ok_refund_flaky gets a providerRef the refund side recognises and
+   * fails to answer once, so the compensation's retry path can be watched.
+   */
+  async refund(req: RefundRequest, ctx: CallContext): Promise<RefundResult> {
+    const entry = this.refunded.get(req.idempotencyKey) ?? { attempts: 0 };
+    entry.attempts += 1;
+    this.refunded.set(req.idempotencyKey, entry);
+    const log = { psp: this.name, idempotencyKey: req.idempotencyKey, providerRef: req.providerRef, amountMinor: req.amountMinor, attempt: entry.attempts, requestId: ctx.requestId };
+    if (entry.result) {
+      this.logger?.info(log, "psp replayed a known refund key (no second refund)");
+      return entry.result;
+    }
+    if (req.providerRef.startsWith("ch_mockrf_") && entry.attempts === 1) {
+      this.logger?.warn(log, "psp did not answer the refund");
+      throw new PspUnavailableError(this.name, "simulated refund timeout");
+    }
+    entry.result = { outcome: "refunded", refundRef: `re_mock_${req.idempotencyKey.replace(/[^a-z0-9]/gi, "").slice(-16)}` };
+    this.stats.refunds += 1;
+    this.logger?.info({ ...log, refundRef: entry.result.refundRef }, "psp refund decided");
+    return entry.result;
+  }
 }
 
 function decide(req: ChargeRequest, attempt: number): ChargeResult | "unavailable" {
@@ -49,6 +74,8 @@ function decide(req: ChargeRequest, attempt: number): ChargeResult | "unavailabl
   switch (req.paymentMethod) {
     case "pm_card_ok":
       return { outcome: "succeeded", providerRef: ref };
+    case "pm_card_ok_refund_flaky":
+      return { outcome: "succeeded", providerRef: ref.replace("ch_mock_", "ch_mockrf_") };
     case "pm_card_declined":
       return { outcome: "declined", code: "card_declined", message: "The card was declined" };
     case "pm_card_insufficient_funds":

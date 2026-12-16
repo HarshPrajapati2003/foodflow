@@ -183,6 +183,10 @@ services:
       USER_SERVICE_URL: http://user-service:4002
       RESTAURANT_SERVICE_URL: http://restaurant-service:4003
       MENU_SERVICE_URL: http://menu-service:4004
+      # Refunds (5.6). NOT in depends_on: payment-service already depends on
+      # order-service, and compose refuses a cycle. Both tolerate the other's
+      # absence (503 inline, the sweep retries), which is the point.
+      PAYMENT_SERVICE_URL: http://payment-service:4007
       INTERNAL_CALL_TIMEOUT_MS: 2000
       INTERNAL_CALL_MAX_ATTEMPTS: 3
       INTERNAL_BREAKER_FAILURE_THRESHOLD: 5
@@ -193,6 +197,7 @@ services:
       # Demo values: a real kitchen gets minutes. Short so the auto-reject can be watched.
       ACCEPT_TIMEOUT_SECONDS: 90
       ACCEPT_SWEEP_INTERVAL_MS: 15000
+      REFUND_SWEEP_INTERVAL_MS: 15000
     expose:
       - "4006"
     depends_on:
