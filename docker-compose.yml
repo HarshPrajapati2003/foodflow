@@ -190,6 +190,9 @@ services:
       DELIVERY_FEE_MINOR: 3000
       IDEMPOTENCY_TTL_HOURS: 24
       IDEMPOTENCY_LEASE_MS: 30000
+      # Demo values: a real kitchen gets minutes. Short so the auto-reject can be watched.
+      ACCEPT_TIMEOUT_SECONDS: 90
+      ACCEPT_SWEEP_INTERVAL_MS: 15000
     expose:
       - "4006"
     depends_on:

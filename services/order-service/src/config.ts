@@ -22,6 +22,10 @@ export const envSchema = baseEnvSchema.extend({
   IDEMPOTENCY_TTL_HOURS: z.coerce.number().int().min(1).max(168).default(24),
   /** How long an in-progress reservation is trusted before a retry may take it over. Must exceed the slowest honest checkout. */
   IDEMPOTENCY_LEASE_MS: z.coerce.number().int().min(1_000).max(300_000).default(30_000),
+  /** How long a restaurant has to accept a PAID order before SYSTEM rejects it (5.5). Minutes in production; seconds in the demo. */
+  ACCEPT_TIMEOUT_SECONDS: z.coerce.number().int().min(10).max(86_400).default(600),
+  /** How often the acceptance sweep runs. */
+  ACCEPT_SWEEP_INTERVAL_MS: z.coerce.number().int().min(1_000).max(3_600_000).default(15_000),
 });
 
 export type Env = z.infer<typeof envSchema>;

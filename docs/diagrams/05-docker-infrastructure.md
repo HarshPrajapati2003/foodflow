@@ -54,7 +54,7 @@ flowchart LR
     GW -->|/cart/*| CS["cart-service :4005<br/>no SQL; hash per user, Lua, TTL"]
     CS -->|cart:&lt;userId&gt; 7d sliding| REDIS
     CS -->|GET /internal/items/:id<br/>2s timeout ×3, budget, breaker| MS
-    GW -->|/orders/*| OS["order-service :4006<br/>checkout, state machine, history"]
+    GW -->|/orders/*| OS["order-service :4006<br/>checkout, state machine, history,<br/>owner queue, acceptance timeout"]
     OS --> PG
     OS -->|GET+DELETE /internal/carts/:userId| CS
     OS -->|GET /internal/users/:id/addresses/:id| US

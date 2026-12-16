@@ -3,7 +3,7 @@ import type { Logger } from "@foodflow/logger";
 import type { AddressClient, CartClient, CartLine, ItemClient, RestaurantClient } from "../dependencies/clients.js";
 import type { IdempotentCompletion, OrderRecord, OrderRepository, OrderSummary, Page, Viewer } from "./order-repository.js";
 import type { OrderStatus } from "../generated/prisma/client.js";
-import type { CancelInput, CreateOrderInput, ListQuery, PaymentStatusInput } from "./schemas.js";
+import type { CancelInput, CreateOrderInput, DecisionInput, ListQuery, PaymentStatusInput, QueueQuery } from "./schemas.js";
 import { canTransition } from "./transitions.js";
 
 export interface CheckoutDeps {
@@ -90,14 +90,81 @@ export class OrderService {
     };
   }
 
-  async get(id: string, viewer: Viewer): Promise<OrderRecord> {
-    const order = await this.orders.findForViewer(id, viewer);
-    if (!order) throw new NotFoundError("Order", id);
+  /**
+   * Who may read an order: its customer, an admin, or (5.5) the owner of its
+   * restaurant. Ownership of a restaurant is restaurant-service's fact, so it
+   * is asked, every time: it can change, and a cached answer would be a
+   * cached decision (concepts, 5.1). Anything not visible is a 404, never a
+   * 403: "there is no such order for you" leaks nothing.
+   */
+  async get(id: string, viewer: Viewer, ctx: CallContext): Promise<OrderRecord> {
+    if (viewer.role !== "RESTAURANT_OWNER") {
+      const order = await this.orders.findForViewer(id, viewer);
+      if (!order) throw new NotFoundError("Order", id);
+      return order;
+    }
+    const order = await this.orders.findById(id);
+    if (!order || !(await this.owns(viewer, order.restaurantId, ctx))) throw new NotFoundError("Order", id);
     return order;
   }
 
   list(customerId: string, query: ListQuery): Promise<Page<OrderSummary>> {
     return this.orders.listForCustomer(customerId, query);
+  }
+
+  /** The owner's queue for one of their restaurants (5.5). A restaurant they do not own does not exist for them. */
+  async queue(restaurantId: string, owner: Viewer, query: QueueQuery, ctx: CallContext): Promise<Page<OrderSummary>> {
+    if (!(await this.owns(owner, restaurantId, ctx))) throw new NotFoundError("Restaurant", restaurantId);
+    return this.orders.listForRestaurant(restaurantId, query);
+  }
+
+  private async owns(owner: Viewer, restaurantId: string, ctx: CallContext): Promise<boolean> {
+    const restaurant = await this.deps.restaurants.find(restaurantId, ctx);
+    return restaurant !== null && restaurant.ownerId === owner.id;
+  }
+
+  /**
+   * The restaurant's decision (5.5): PAID -> ACCEPTED or REJECTED, by the
+   * owner of that restaurant. Same shape as cancel: read, precondition,
+   * table, compare-and-set. Rejecting a PAID order means the money must go
+   * back: that is the saga's first compensation, and it is 5.6's job; here
+   * the order simply records the fact.
+   */
+  async decide(id: string, owner: Viewer, to: "ACCEPTED" | "REJECTED", input: DecisionInput, ctx: CallContext, ifMatch?: Precondition): Promise<OrderRecord> {
+    const order = await this.get(id, owner, ctx);
+    if (ifMatch && !ifMatch.accepts(order.version)) {
+      throw new AppError(412, "PRECONDITION_FAILED", "The order changed since you last fetched it; fetch it again and retry", { currentVersion: order.version });
+    }
+    if (!canTransition(order.status, to, owner.role)) {
+      throw new ConflictError("INVALID_STATUS_TRANSITION", `An order in state ${order.status} cannot be ${to.toLowerCase()}`, { from: order.status, to });
+    }
+    const reason = input.reason ?? (to === "ACCEPTED" ? "accepted by restaurant" : "rejected by restaurant");
+    return this.orders.transition(id, { status: order.status, version: order.version }, to, { id: owner.id, role: owner.role }, reason);
+  }
+
+  /**
+   * The acceptance timeout (5.5). A PAID order the restaurant has not decided
+   * on by `cutoff` is rejected by SYSTEM, so the customer is not left waiting
+   * on a kitchen that may have closed, and the refund (5.6) can begin. A
+   * timeout is how a saga stops waiting for a participant that may never
+   * answer. Each row is its own compare-and-set: an owner accepting in the
+   * same instant wins or loses cleanly, never both. Returns how many were
+   * rejected.
+   */
+  async rejectUnaccepted(cutoff: Date): Promise<number> {
+    const stale = await this.orders.findUnaccepted(cutoff);
+    let rejected = 0;
+    for (const order of stale) {
+      try {
+        await this.orders.transition(order.id, { status: "PAID", version: order.version }, "REJECTED", { id: null, role: "SYSTEM" }, "not accepted within the acceptance window");
+        rejected += 1;
+        this.logger.warn({ orderId: order.id, restaurantId: order.restaurantId, paidAt: order.updatedAt }, "order auto-rejected: acceptance window elapsed");
+      } catch (err) {
+        if (!(err instanceof ConflictError && err.code === "ORDER_MODIFIED")) throw err;
+        this.logger.info({ orderId: order.id }, "acceptance sweep skipped an order that just changed");
+      }
+    }
+    return rejected;
   }
 
   /** For internal callers: no ownership filter, they are services, not users. */
@@ -152,8 +219,8 @@ export class OrderService {
    * when it is stale we answer 412 before deciding anything, because the
    * client is reasoning about an order that no longer exists in that form.
    */
-  async cancel(id: string, viewer: Viewer, input: CancelInput, ifMatch?: Precondition): Promise<OrderRecord> {
-    const order = await this.get(id, viewer);
+  async cancel(id: string, viewer: Viewer, input: CancelInput, ctx: CallContext, ifMatch?: Precondition): Promise<OrderRecord> {
+    const order = await this.get(id, viewer, ctx);
     if (ifMatch && !ifMatch.accepts(order.version)) {
       throw new AppError(412, "PRECONDITION_FAILED", "The order changed since you last fetched it; fetch it again and retry", { currentVersion: order.version });
     }

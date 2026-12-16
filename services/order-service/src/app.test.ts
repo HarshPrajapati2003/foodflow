@@ -6,6 +6,7 @@ import { fingerprint, ServiceUnavailableError } from "@foodflow/common";
 import { createApp } from "./app.js";
 import { IdempotencyRepository } from "./idempotency/idempotency-repository.js";
 import { OrderRepository } from "./orders/order-repository.js";
+import { OrderService } from "./orders/order-service.js";
 import { createDb } from "./db.js";
 import type { AddressClient, AddressSnapshot, CartClient, CartSnapshot, ItemClient, ItemSummary, RestaurantClient, RestaurantSummary } from "./dependencies/clients.js";
 
@@ -430,5 +431,90 @@ describe("internal order endpoints for payment-service (5.4)", () => {
     expect(late.status).toBe(409);
     expect(late.body.error.details).toEqual({ from: "CANCELLED", to: "PAID" });
     expect((await request(app).get(`/orders/${id}`).set(as(alice))).body.data.order).toMatchObject({ status: "CANCELLED", paymentId });
+  });
+});
+
+describe("restaurant owner: queue, accept, reject, acceptance timeout (5.5)", () => {
+  const carol = "0193e9c0-0000-7000-8000-00000000000c";
+  const owner = as(bob, "RESTAURANT_OWNER");
+  const paymentOf = (id: string) => `0193e9c0-0000-7000-8000-${id.slice(-12)}`;
+  const place = async () => (await request(app).post("/orders").set(idem()).set(as(alice)).send({ addressId: home })).body.data.order.id as string;
+  const paid = async () => {
+    const id = await place();
+    for (const status of ["PENDING", "SUCCEEDED"]) await request(app).post(`/internal/orders/${id}/payment`).send({ paymentId: paymentOf(id), status });
+    return id;
+  };
+  const ids = (res: { body: { data: { orders: Array<{ id: string }> } } }) => res.body.data.orders.map((o) => o.id);
+
+  it("the queue is the owner's, oldest first, one status at a time, keyset paged", async () => {
+    const first = await paid();
+    const second = await paid();
+    const created = await place();
+    const queue = await request(app).get(`/orders/restaurant/${r1}`).set(owner);
+    expect(queue.status).toBe(200);
+    expect(ids(queue)).toEqual([first, second]);
+    expect(queue.body.data.orders[0]).toMatchObject({ status: "PAID", itemCount: 2, totalMinor: 28700 });
+    expect(ids(await request(app).get(`/orders/restaurant/${r1}`).query({ status: "CREATED" }).set(owner))).toEqual([created]);
+    const page1 = await request(app).get(`/orders/restaurant/${r1}`).query({ limit: 1 }).set(owner);
+    expect(ids(page1)).toEqual([first]);
+    expect(ids(await request(app).get(`/orders/restaurant/${r1}`).query({ limit: 1, cursor: page1.body.meta.nextCursor }).set(owner))).toEqual([second]);
+    expect(ids(await request(app).get(`/orders/restaurant/${r2}`).set(owner))).toEqual([]); // bob owns r2 too; nothing there
+
+    expect((await request(app).get(`/orders/restaurant/${r1}`).set(as(alice))).status).toBe(403);
+    const stranger = await request(app).get(`/orders/restaurant/${r1}`).set(as(carol, "RESTAURANT_OWNER"));
+    expect(stranger.status).toBe(404);
+    expect(stranger.body.error.code).toBe("RESTAURANT_NOT_FOUND");
+  });
+
+  it("an owner reads orders of their restaurant only", async () => {
+    const id = await paid();
+    expect((await request(app).get(`/orders/${id}`).set(owner)).status).toBe(200);
+    expect((await request(app).get(`/orders/${id}`).set(as(carol, "RESTAURANT_OWNER"))).status).toBe(404);
+  });
+
+  it("accept and reject move a PAID order once, as the owner, with ETag / If-Match; others are 403 or 404", async () => {
+    const id = await paid();
+    const got = await request(app).get(`/orders/${id}`).set(owner);
+    expect(got.headers["etag"]).toBe('"2"');
+    expect((await request(app).post(`/orders/${id}/accept`).set(as(alice)).send({})).status).toBe(403);
+    expect((await request(app).post(`/orders/${id}/accept`).set(as(carol, "RESTAURANT_OWNER")).send({})).status).toBe(404);
+    const stale = await request(app).post(`/orders/${id}/accept`).set(owner).set("If-Match", '"0"').send({});
+    expect(stale.status).toBe(412);
+
+    const accepted = await request(app).post(`/orders/${id}/accept`).set(owner).set("If-Match", got.headers["etag"]!).send({});
+    expect(accepted.status).toBe(200);
+    expect(accepted.headers["etag"]).toBe('"3"');
+    expect(accepted.body.data.order).toMatchObject({ status: "ACCEPTED", version: 3 });
+    expect(accepted.body.data.order.history.at(-1)).toMatchObject({ from: "PAID", to: "ACCEPTED", actorId: bob, actorRole: "RESTAURANT_OWNER", reason: "accepted by restaurant" });
+    const again = await request(app).post(`/orders/${id}/reject`).set(owner).send({ reason: "too late" });
+    expect(again.status).toBe(409);
+    expect(again.body.error).toMatchObject({ code: "INVALID_STATUS_TRANSITION", details: { from: "ACCEPTED", to: "REJECTED" } });
+
+    const other = await paid();
+    const rejected = await request(app).post(`/orders/${other}/reject`).set(owner).send({ reason: "out of paneer" });
+    expect(rejected.body.data.order).toMatchObject({ status: "REJECTED" });
+    expect(rejected.body.data.order.history.at(-1)).toMatchObject({ to: "REJECTED", reason: "out of paneer" });
+    const unpaid = await place();
+    expect((await request(app).post(`/orders/${unpaid}/accept`).set(owner).send({})).body.error.details).toEqual({ from: "CREATED", to: "ACCEPTED" });
+    expect((await request(app).post(`/orders/${other}/accept`).set(owner).send({ reason: "" })).status).toBe(400);
+  });
+
+  it("the acceptance timeout rejects PAID orders nobody decided on, as SYSTEM, and leaves the rest alone", async () => {
+    const forgotten = await paid();
+    const fresh = await paid();
+    const acceptedLate = await paid();
+    await request(app).post(`/orders/${acceptedLate}/accept`).set(owner).send({});
+    const long = new Date(Date.now() - 20 * 60_000);
+    await db.order.update({ where: { id: forgotten }, data: { updatedAt: long } });
+    await db.order.update({ where: { id: acceptedLate }, data: { updatedAt: long } });
+
+    const service = new OrderService(new OrderRepository(db), { cart, addresses, restaurants, items }, { deliveryFeeMinor: 3000 }, logger);
+    expect(await service.rejectUnaccepted(new Date(Date.now() - 10 * 60_000))).toBe(1);
+    const after = (await request(app).get(`/orders/${forgotten}`).set(as(alice))).body.data.order;
+    expect(after.status).toBe("REJECTED");
+    expect(after.history.at(-1)).toMatchObject({ from: "PAID", to: "REJECTED", actorRole: "SYSTEM", actorId: null, reason: "not accepted within the acceptance window" });
+    expect((await request(app).get(`/orders/${fresh}`).set(as(alice))).body.data.order.status).toBe("PAID");
+    expect((await request(app).get(`/orders/${acceptedLate}`).set(as(alice))).body.data.order.status).toBe("ACCEPTED");
+    expect(await service.rejectUnaccepted(new Date(Date.now() - 10 * 60_000))).toBe(0); // nothing left to reject
   });
 });

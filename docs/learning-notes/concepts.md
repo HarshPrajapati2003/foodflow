@@ -1110,4 +1110,59 @@ outcome is reported, the payment says SUCCEEDED and the order says PAYMENT_PENDI
 to retry; nothing reconciles on its own yet. Two services, one PSP, four network calls, and already two
 places where the truth is split. Phase 6 exists because of this paragraph.
 
+### A queue is read from the front (Milestone 5.5)
+The customer's order list is newest first: it is a history. The restaurant's queue is oldest first: it is
+work, and the order that has waited longest is the one to look at. Same table, same keyset technique on
+the time-ordered uuid v7 id, opposite direction (`id > cursor`, ascending), one status at a time, served by
+the (restaurant_id, status) index declared in 5.1 for exactly this moment.
+
+### Ownership is another service's fact
+"Is this your restaurant?" is restaurant-service's to answer, so order-service asks it on every owner
+request, through the same internal lookup checkout uses. A restaurant the caller does not own does not
+exist for them: 404, never 403, so the API leaks nothing about other people's restaurants. That one extra
+call per request is the price of not caching a decision; if traces show it matters, Phase 7 caches it with
+a TTL and an invalidation, which is a different thing from trusting a claim forever.
+
+### A saga is a sequence of local transactions with compensations
+There is no transaction across order_db, payment_db and the PSP. What FoodFlow has instead, since 5.4, is a
+SAGA: a sequence of local transactions, each committed on its own, where every step that cannot be undone
+by a rollback needs a COMPENSATING step that undoes its effect. Place (order_db), pay (payment_db + PSP),
+mark paid (order_db), accept or reject (order_db). The compensations: cancel the order; refund the money;
+and, for reject-after-pay, refund again. 5.4 and 5.5 built the forward steps; 5.6 builds the first
+compensation (refund). The pattern has a name because the failure modes repeat in every system that
+splits a business transaction across stores.
+
+### The failures of this saga, enumerated
+Where the chain can break, and what the system does today:
+- Checkout dies after the order commits: the client's Idempotency-Key replays the order. Fine.
+- PSP times out: payment INITIATED, order PAYMENT_PENDING; the retry resumes with the same PSP key. Fine.
+- order-service down when the outcome is reported: payment SUCCEEDED, order PAYMENT_PENDING; heals only
+  when the client retries. Nothing reconciles on its own.
+- Customer cancels while the PSP is charging: money taken, order CANCELLED; logged, un-acknowledged row.
+  Refund owed.
+- Restaurant rejects a PAID order, or the acceptance window elapses: order REJECTED, money taken. Refund
+  owed.
+- Customer cancels an ACCEPTED order: money taken, kitchen may have started. Refund owed, policy needed.
+- Restaurant never sees the order because its screen is closed: the acceptance timeout rejects for it.
+Three of seven end with "refund owed". That is 5.6.
+
+### Timeouts are how a saga stops waiting
+A participant that may never answer (a restaurant that closed, a PSP that hangs) must not hold the saga
+open forever, because the customer and the money are waiting too. The acceptance sweep is the saga's
+timeout for the restaurant: after the window, SYSTEM decides "rejected", one compare-and-set per order,
+so an owner clicking accept in the same instant wins or loses cleanly. The sweep's query needed its own
+index, (status, updated_at): the existing (restaurant_id, status) one cannot serve a status-only predicate,
+and a job that scans the table every 15 seconds is load the service inflicts on itself.
+
+### Why the synchronous saga hurts
+Four network calls sit inside one customer request: cart, address, restaurant, menu for checkout; order,
+PSP, order again for payment; restaurant for every owner click. Availability multiplies: five services at
+99.9 % give the request 99.5 %, and a slow one makes every caller slow (temporal coupling). Retries at one
+layer amplify at the next. The orchestration is hidden inside request handlers, so the only record of
+"where is this saga" is whatever each row happens to say. And when a step fails after money moved, the
+caller gets a 503 or 409 and a log line, while the truth is split across two databases. Phase 6 replaces
+the calls between services with events written in the same transaction as the state (the outbox), consumed
+at least once by handlers that are already idempotent by state. The handlers do not change; what changes
+is that no request waits for them.
+
 *(entries continue as we build)*

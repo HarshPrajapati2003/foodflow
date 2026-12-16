@@ -80,7 +80,7 @@ pnpm seed:demo                     # demo owner + two published restaurants with
 
 | What | Where |
 |---|---|
-| Public entry point (nginx → api-gateway) | http://localhost:8000 (try `/restaurants`, `/auth/register`, `/auth/login`, `/auth/me` with a Bearer token, `/.well-known/jwks.json`, `/users/me`, `/users/me/addresses`, `/restaurants?city=Pune`, `/restaurants/mine`, `PATCH /restaurants/:id/status`, `/menus/:restaurantId` (watch `X-Cache`), `PUT /cart/items/:itemId`, `/cart`, `POST /orders { addressId }` with an `Idempotency-Key` header, `/orders`, `POST /orders/:id/cancel`, `POST /payments { orderId, paymentMethod: "pm_card_ok" }` with an `Idempotency-Key`, `/payments/:id`, `/nginx/health`) |
+| Public entry point (nginx → api-gateway) | http://localhost:8000 (try `/restaurants`, `/auth/register`, `/auth/login`, `/auth/me` with a Bearer token, `/.well-known/jwks.json`, `/users/me`, `/users/me/addresses`, `/restaurants?city=Pune`, `/restaurants/mine`, `PATCH /restaurants/:id/status`, `/menus/:restaurantId` (watch `X-Cache`), `PUT /cart/items/:itemId`, `/cart`, `POST /orders { addressId }` with an `Idempotency-Key` header, `/orders`, `POST /orders/:id/cancel`, `POST /payments { orderId, paymentMethod: "pm_card_ok" }` with an `Idempotency-Key`, `/payments/:id`, `/orders/restaurant/:restaurantId?status=PAID` and `POST /orders/:id/accept|reject` with an owner token, `/nginx/health`) |
 | Kafka UI | http://localhost:8080 |
 | PostgreSQL / Redis / Kafka from the host | localhost:5433 / localhost:6379 / localhost:29092 |
 | Services | **not** published to the host; reachable only through nginx → api-gateway |
@@ -134,6 +134,15 @@ behind a `PaymentProvider` interface, driven by the method token: `pm_card_ok`, 
 `pm_card_insufficient_funds`, `pm_psp_unavailable` (503, resumable), `pm_psp_flaky` (fails once). The
 idempotency middleware now lives in `@foodflow/common`; order-service's `POST /internal/orders/:id/payment` is
 idempotent by state (SYSTEM actor), which is what makes it safe for `InternalClient.post` to retry with a key.
+
+The restaurant's side (Phase 5.5) is on order-service too: `GET /orders/restaurant/:restaurantId?status=PAID` is
+the owner's queue (oldest first, keyset paged; restaurant-service is asked whether the caller owns it, else 404),
+`POST /orders/:id/accept` and `POST /orders/:id/reject { reason? }` move a PAID order with the same ETag /
+If-Match and compare-and-set rules as cancel, and owners may read their restaurants' orders. A sweep rejects PAID
+orders nobody decided on within `ACCEPT_TIMEOUT_SECONDS` (90 s in compose, minutes in life) as the SYSTEM actor:
+a saga's timeout for a participant that may never answer. With that, place → pay → accept runs end to end,
+synchronously, and its failure modes are listed in the learning notes; three of them end in "refund owed",
+which is Phase 5.6.
 Schema changes (Phase 4.6) are forward-only Prisma migrations committed next to the code, applied by a job
 (`docker compose run --rm migrate`, image in [infrastructure/migrate/](infrastructure/migrate/)) before the
 new version starts, and checked for drift with `pnpm db:check`; see ADR-027 for the expand/contract rules.

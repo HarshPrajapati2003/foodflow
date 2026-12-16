@@ -64,6 +64,8 @@ model Order {
   @@index([customerId, id])
   // the restaurant's queue (5.5): open orders for one restaurant.
   @@index([restaurantId, status])
+  // the acceptance-timeout sweep (5.5): PAID orders older than the window.
+  @@index([status, updatedAt])
   @@map("orders")
 }
 

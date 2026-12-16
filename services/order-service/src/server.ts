@@ -6,6 +6,8 @@ import { type Env, loadConfig } from "./config.js";
 import { createDb, pingDb } from "./db.js";
 import { HttpAddressClient, HttpCartClient, HttpItemClient, HttpRestaurantClient } from "./dependencies/clients.js";
 import { IdempotencyRepository } from "./idempotency/idempotency-repository.js";
+import { OrderRepository } from "./orders/order-repository.js";
+import { OrderService } from "./orders/order-service.js";
 
 /** One InternalClient per upstream: each gets its own breaker and retry budget. */
 function internal(env: Env, logger: Logger, dependency: string, baseUrl: string): InternalClient {
@@ -27,15 +29,19 @@ function main(): void {
 
   const db = createDb(env.DATABASE_URL);
 
+  const clients = {
+    cart: new HttpCartClient(internal(env, logger, "cart-service", env.CART_SERVICE_URL)),
+    addresses: new HttpAddressClient(internal(env, logger, "user-service", env.USER_SERVICE_URL)),
+    restaurants: new HttpRestaurantClient(internal(env, logger, "restaurant-service", env.RESTAURANT_SERVICE_URL)),
+    items: new HttpItemClient(internal(env, logger, "menu-service", env.MENU_SERVICE_URL)),
+  };
+  const service = new OrderService(new OrderRepository(db), clients, { deliveryFeeMinor: env.DELIVERY_FEE_MINOR }, logger);
+
   const app = createApp({
     logger,
     db,
-    clients: {
-      cart: new HttpCartClient(internal(env, logger, "cart-service", env.CART_SERVICE_URL)),
-      addresses: new HttpAddressClient(internal(env, logger, "user-service", env.USER_SERVICE_URL)),
-      restaurants: new HttpRestaurantClient(internal(env, logger, "restaurant-service", env.RESTAURANT_SERVICE_URL)),
-      items: new HttpItemClient(internal(env, logger, "menu-service", env.MENU_SERVICE_URL)),
-    },
+    clients,
+    service,
     deliveryFeeMinor: env.DELIVERY_FEE_MINOR,
     idempotency: { ttlMs: env.IDEMPOTENCY_TTL_HOURS * 3_600_000, leaseMs: env.IDEMPOTENCY_LEASE_MS },
     version: process.env["APP_VERSION"] ?? "dev",
@@ -69,6 +75,20 @@ function main(): void {
       .catch((err: unknown) => logger.warn({ err }, "idempotency sweep failed"));
   }, 10 * 60_000);
   sweep.unref();
+
+  // The acceptance timeout (5.5): the saga's way of not waiting forever for
+  // a restaurant. Same caveats as the sweep above: fine for one instance,
+  // harmless but repeated with N (every row is a compare-and-set), and a job
+  // in Phase 11. Logged at warn per order: each one is a refund (5.6).
+  const acceptance = setInterval(() => {
+    service
+      .rejectUnaccepted(new Date(Date.now() - env.ACCEPT_TIMEOUT_SECONDS * 1_000))
+      .then((rejected) => {
+        if (rejected > 0) logger.warn({ rejected, timeoutSeconds: env.ACCEPT_TIMEOUT_SECONDS }, "acceptance sweep rejected unaccepted orders");
+      })
+      .catch((err: unknown) => logger.warn({ err }, "acceptance sweep failed"));
+  }, env.ACCEPT_SWEEP_INTERVAL_MS);
+  acceptance.unref();
 
   const shutdown = (signal: NodeJS.Signals): void => {
     if (state.shuttingDown) return;

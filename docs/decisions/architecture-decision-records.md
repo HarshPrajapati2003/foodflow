@@ -431,6 +431,37 @@ retry (a reconciliation job is Phase 6/11); the mock PSP forgets its keys on res
 on a paid order is 409, not a replay: replays belong to the same key. Switching payment method while an attempt is
 unsettled is 409 `PAYMENT_IN_PROGRESS`. `GET /payments?orderId=` is a list of at most one.
 
+## ADR-032: The restaurant's queue and decision live on order-service; an acceptance timeout rejects as SYSTEM; the chain is a synchronous saga
+
+**Context.** After 5.4 an order is PAID and nobody is looking at it. The restaurant must see its queue and
+accept or reject, the customer must see the decision, and a kitchen that never answers must not hold a
+customer's money forever. This closes the "place → pay → accept" chain the phase set out to build, and makes
+the chain's nature visible: a saga, run synchronously.
+**Options.** The queue on restaurant-service with its own `restaurant_orders` view (fed by events, the
+Phase 6 shape) vs on order-service reading its own table; the path as `/restaurants/:id/orders` vs
+`/orders/restaurant/:id`; ownership checked from a cached claim vs asked of restaurant-service per request;
+newest-first vs oldest-first; an acceptance timeout now vs later; the sweep's query on the existing
+(restaurant_id, status) index vs a new (status, updated_at) index; owner reads of single orders allowed vs not.
+**Decision.** order-service serves `GET /orders/restaurant/:restaurantId?status=PAID&limit&cursor`
+(RESTAURANT_OWNER; oldest first, keyset on the uuid v7 id, 404 `RESTAURANT_NOT_FOUND` unless
+restaurant-service says the caller owns it), `POST /orders/:id/accept` and `POST /orders/:id/reject
+{ reason? }` (PAID → ACCEPTED / REJECTED by the owner, If-Match honoured, compare-and-set on version, history
+row with the owner as actor), and owners may `GET /orders/:id` for their restaurants' orders. A sweep every
+`ACCEPT_SWEEP_INTERVAL_MS` rejects PAID orders older than `ACCEPT_TIMEOUT_SECONDS` as SYSTEM with reason
+"not accepted within the acceptance window", one compare-and-set per row, served by a new
+(status, updated_at) index (expand-only migration). Compose uses a 90 s window for the demo.
+**Why.** On order-service because the orders are there and the synchronous phase should not grow a second
+copy of them; the event-fed view on restaurant-service is Phase 6's reason to exist, not 5.5's. The path
+keeps the first segment naming the owning service (ADR-024). Ownership is asked each time because it is
+another service's fact and can change (ADR-028's "cached decision" lesson). Oldest first because a queue is
+read from the front. The timeout now because a saga must not wait forever for a participant, and SYSTEM
+because no human decided; it needs its own index because `(restaurant_id, status)` cannot serve a
+status-only predicate and a 15-second full scan is self-inflicted load.
+**Consequences.** Every owner request costs one internal call to restaurant-service (cached in Phase 7 if it
+shows up in traces). REJECTED and CANCELLED-after-PAID now exist with money taken and no refund: 5.6. The
+sweep runs per instance (harmless, each row is a CAS) until Phase 11 makes it a job. Customers may still
+cancel an ACCEPTED order; the restaurant's policy for that is a Phase 7+ rule.
+
 ## ADR-011: Transactional Outbox + idempotent consumers for at-least-once delivery
 
 **Context.** The dual-write problem: writing to PostgreSQL and publishing to Kafka cannot be made atomic directly.

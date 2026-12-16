@@ -24,6 +24,8 @@ export interface AppDeps {
   clients: CheckoutDeps;
   deliveryFeeMinor: number;
   idempotency: IdempotencyOptions;
+  /** Supplied by server.ts so the acceptance sweep shares the instance; tests let createApp build one. */
+  service?: OrderService;
   readinessChecks?: Record<string, HealthCheck>;
   version?: string;
 }
@@ -48,7 +50,7 @@ export function createApp(deps: AppDeps): Express {
 
   app.use(express.json({ limit: "10kb" })); // checkout is one address id; cancel is one reason
 
-  const service = new OrderService(new OrderRepository(deps.db), deps.clients, { deliveryFeeMinor: deps.deliveryFeeMinor }, deps.logger);
+  const service = deps.service ?? new OrderService(new OrderRepository(deps.db), deps.clients, { deliveryFeeMinor: deps.deliveryFeeMinor }, deps.logger);
   app.use("/orders", orderRouter(service, new IdempotencyRepository(deps.db, deps.idempotency)));
   // Private-network only (no gateway route for "/internal"): payment-service reads an order and reports where the money stands.
   app.use("/internal", internalRouter(service));

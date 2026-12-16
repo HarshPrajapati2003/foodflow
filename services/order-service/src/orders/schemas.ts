@@ -22,7 +22,26 @@ export const listQuery = z
   })
   .strict();
 
+/** The restaurant's queue (5.5): one status at a time, oldest first. */
+export const restaurantParams = z.object({ restaurantId: z.uuid() }).strict();
+export const ORDER_STATUSES = [
+  "CREATED", "PAYMENT_PENDING", "PAID", "PAYMENT_FAILED", "ACCEPTED", "REJECTED", "PREPARING", "READY_FOR_PICKUP",
+  "PARTNER_ASSIGNED", "PICKED_UP", "DELIVERED", "CANCELLED", "REFUND_PENDING", "REFUNDED",
+] as const;
+export const queueQuery = z
+  .object({
+    status: z.enum(ORDER_STATUSES).default("PAID"),
+    limit: z.coerce.number().int().min(1).max(50).default(20),
+    cursor: z.uuid().optional(),
+  })
+  .strict();
+
+/** The owner's decision on a PAID order: accept, or reject with an optional reason the customer will see. */
+export const decisionSchema = z.object({ reason: z.string().trim().min(1).max(200).optional() }).strict();
+
 export type CreateOrderInput = z.infer<typeof createOrderSchema>;
+export type QueueQuery = z.infer<typeof queueQuery>;
+export type DecisionInput = z.infer<typeof decisionSchema>;
 export type CancelInput = z.infer<typeof cancelSchema>;
 export type ListQuery = z.infer<typeof listQuery>;
 export type PaymentStatusInput = z.infer<typeof paymentStatusSchema>;
