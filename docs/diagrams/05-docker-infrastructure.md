@@ -60,9 +60,12 @@ flowchart LR
     OS -->|GET /internal/users/:id/addresses/:id| US
     OS -->|GET /internal/restaurants/:id| RS
     OS -->|GET /internal/items/:id| MS
-    MIG["migrate job (profile tools)<br/>prisma migrate deploy ×4"] -.->|on demand, before a release| PG
+    GW -->|/payments/*| PS["payment-service :4007<br/>one payment per order, mock PSP in-process"]
+    PS --> PG
+    PS -->|GET /internal/orders/:id<br/>POST /internal/orders/:id/payment (by-state idempotent)| OS
+    MIG["migrate job (profile tools)<br/>prisma migrate deploy ×6"] -.->|on demand, before a release| PG
     GW -.->|GET jwks, cached| AUTH
-    AUTH --> PG[(postgres:17<br/>auth_db · user_db · restaurant_db · menu_db · order_db)]
+    AUTH --> PG[(postgres:17<br/>auth_db · user_db · restaurant_db · menu_db · order_db · payment_db)]
     AUTH -.->|secret file| KEY[/"/run/secrets/jwt_private_key"/]
     RS -.->|Phase 7| REDIS[(redis:7 AOF everysec<br/>cache + cart store)]
     RS -.->|Phase 6| KAFKA[(kafka 3.9 KRaft)]

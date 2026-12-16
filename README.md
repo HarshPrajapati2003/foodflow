@@ -40,7 +40,7 @@ foodflow/
     menu-service/                Categories, items, availability, cache-aside menu reads
     cart-service/                Carts in Redis (hash per user, Lua invariants, sliding TTL)
     order-service/               Checkout, order state machine, status history (saga + outbox from Phase 6)
-    payment-service/             Mock PSP integration, idempotent charges, refunds
+    payment-service/             One payment per order, mock PSP behind a provider interface, refunds (5.6)
     delivery-service/            Partner assignment, location tracking
     notification-service/        Email / simulated push, notification log (MongoDB)
     search-service/              Read-optimised search index (CQRS read model)
@@ -80,14 +80,14 @@ pnpm seed:demo                     # demo owner + two published restaurants with
 
 | What | Where |
 |---|---|
-| Public entry point (nginx → api-gateway) | http://localhost:8000 (try `/restaurants`, `/auth/register`, `/auth/login`, `/auth/me` with a Bearer token, `/.well-known/jwks.json`, `/users/me`, `/users/me/addresses`, `/restaurants?city=Pune`, `/restaurants/mine`, `PATCH /restaurants/:id/status`, `/menus/:restaurantId` (watch `X-Cache`), `PUT /cart/items/:itemId`, `/cart`, `POST /orders { addressId }` with an `Idempotency-Key` header, `/orders`, `POST /orders/:id/cancel`, `/nginx/health`) |
+| Public entry point (nginx → api-gateway) | http://localhost:8000 (try `/restaurants`, `/auth/register`, `/auth/login`, `/auth/me` with a Bearer token, `/.well-known/jwks.json`, `/users/me`, `/users/me/addresses`, `/restaurants?city=Pune`, `/restaurants/mine`, `PATCH /restaurants/:id/status`, `/menus/:restaurantId` (watch `X-Cache`), `PUT /cart/items/:itemId`, `/cart`, `POST /orders { addressId }` with an `Idempotency-Key` header, `/orders`, `POST /orders/:id/cancel`, `POST /payments { orderId, paymentMethod: "pm_card_ok" }` with an `Idempotency-Key`, `/payments/:id`, `/nginx/health`) |
 | Kafka UI | http://localhost:8080 |
 | PostgreSQL / Redis / Kafka from the host | localhost:5433 / localhost:6379 / localhost:29092 |
 | Services | **not** published to the host; reachable only through nginx → api-gateway |
 
 Request path: `nginx :8000` → `api-gateway :4000` (verifies the JWT against auth-service's JWKS, stamps
 `x-user-id` / `x-user-role`, routes by path prefix) → `auth-service :4001`, `user-service :4002`,
-`restaurant-service :4003`, `menu-service :4004`, `cart-service :4005` or `order-service :4006`. The user-service (Phase 4.1) owns profiles and delivery addresses under `/users/me`;
+`restaurant-service :4003`, `menu-service :4004`, `cart-service :4005`, `order-service :4006` or `payment-service :4007`. The user-service (Phase 4.1) owns profiles and delivery addresses under `/users/me`;
 the profile row is created lazily on first touch and keyed by the id auth-service minted, with no cross-database
 foreign key. Ownership is in every WHERE clause (another user's address is a 404), per-user invariants (max
 addresses, one default) run under a row lock on the profile, and `GET /users/:id` is ADMIN-only.
@@ -123,6 +123,17 @@ a concurrent write is 409 `ORDER_MODIFIED` instead of a lost update. `GET /order
 send it back as `If-Match` on `POST /orders/:id/cancel` to get 412 `PRECONDITION_FAILED` if the order changed
 since you looked. The column was added as three migrations (expand, backfill, contract) to practise a zero-downtime
 schema change.
+
+The payment-service (Phase 5.4, `:4007`) owns `payment_db` and takes the money: `POST /payments { orderId,
+paymentMethod }` (customer, `Idempotency-Key` required) reads the order from order-service's internal endpoint
+(the amount is never the client's to say), claims the one payment the order may have (`order_id UNIQUE`), tells
+order-service PAYMENT_PENDING, charges the provider with the payment id as the provider's idempotency key, records
+the answer by compare-and-set, and tells order-service PAID or PAYMENT_FAILED. Every step is safe to repeat, so a
+retry after a 503 resumes the same payment instead of starting a second one. The provider is an in-process mock
+behind a `PaymentProvider` interface, driven by the method token: `pm_card_ok`, `pm_card_declined` (402),
+`pm_card_insufficient_funds`, `pm_psp_unavailable` (503, resumable), `pm_psp_flaky` (fails once). The
+idempotency middleware now lives in `@foodflow/common`; order-service's `POST /internal/orders/:id/payment` is
+idempotent by state (SYSTEM actor), which is what makes it safe for `InternalClient.post` to retry with a key.
 Schema changes (Phase 4.6) are forward-only Prisma migrations committed next to the code, applied by a job
 (`docker compose run --rm migrate`, image in [infrastructure/migrate/](infrastructure/migrate/)) before the
 new version starts, and checked for drift with `pnpm db:check`; see ADR-027 for the expand/contract rules.

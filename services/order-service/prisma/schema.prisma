@@ -51,6 +51,10 @@ model Order {
   // (id, version) and bumps it; a stale writer matches zero rows and gets 409.
   // Exposed as the ETag of GET /orders/:id so clients can send If-Match.
   version          Int         @default(0)
+  // The payment attached to this order (payment-service's id), set when the
+  // order moves to PAYMENT_PENDING (5.4). Nullable for good: an order that was
+  // never paid for has no payment. No foreign key: different database.
+  paymentId        String?     @map("payment_id") @db.Uuid
   items            OrderItem[]
   history          OrderStatusHistory[]
   createdAt        DateTime    @default(now()) @map("created_at") @db.Timestamptz(3)

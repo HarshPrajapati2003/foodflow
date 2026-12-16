@@ -204,6 +204,40 @@ services:
       menu-service:
         condition: service_healthy
     networks: [foodflow]
+
+  # ---------------------------------------------------------------- Payment Service
+  # Takes the money (Phase 5.4, synchronous): one payment per order (UNIQUE
+  # order_id), the mock PSP in-process behind a provider interface with our
+  # payment id as its idempotency key, and order-service told before and after
+  # the charge over /internal (idempotent by state). Resumable from any step.
+  payment-service:
+    build:
+      context: .
+      dockerfile: services/payment-service/Dockerfile
+    image: foodflow/payment-service:dev
+    container_name: foodflow-payment-service
+    environment:
+      NODE_ENV: production
+      SERVICE_NAME: payment-service
+      PORT: 4007
+      LOG_LEVEL: info
+      DATABASE_URL: postgresql://payment_svc:${SERVICE_DB_PASSWORD}@postgres:5432/payment_db
+      ORDER_SERVICE_URL: http://order-service:4006
+      INTERNAL_CALL_TIMEOUT_MS: 2000
+      INTERNAL_CALL_MAX_ATTEMPTS: 3
+      INTERNAL_BREAKER_FAILURE_THRESHOLD: 5
+      INTERNAL_BREAKER_COOLDOWN_MS: 10000
+      IDEMPOTENCY_TTL_HOURS: 24
+      IDEMPOTENCY_LEASE_MS: 30000
+      PSP_PROVIDER: mock
+    expose:
+      - "4007"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      order-service:
+        condition: service_healthy
+    networks: [foodflow]
   # ---------------------------------------------------------------- Migrations (job)
   # Not a long-running service: "docker compose run --rm migrate" applies every
   # service's Prisma migrations inside the compose network, then exits. The
@@ -221,6 +255,7 @@ services:
       RESTAURANT_DATABASE_URL: postgresql://restaurant_svc:${SERVICE_DB_PASSWORD}@postgres:5432/restaurant_db
       MENU_DATABASE_URL: postgresql://menu_svc:${SERVICE_DB_PASSWORD}@postgres:5432/menu_db
       ORDER_DATABASE_URL: postgresql://order_svc:${SERVICE_DB_PASSWORD}@postgres:5432/order_db
+      PAYMENT_DATABASE_URL: postgresql://payment_svc:${SERVICE_DB_PASSWORD}@postgres:5432/payment_db
     depends_on:
       postgres:
         condition: service_healthy
@@ -334,6 +369,7 @@ services:
       MENU_SERVICE_URL: http://menu-service:4004
       CART_SERVICE_URL: http://cart-service:4005
       ORDER_SERVICE_URL: http://order-service:4006
+      PAYMENT_SERVICE_URL: http://payment-service:4007
       # Below nginx's proxy_read_timeout (30s) so the gateway, not nginx, reports upstream timeouts.
       UPSTREAM_TIMEOUT_MS: 25000
       # Rate limits live in Redis so every gateway instance shares one count.
@@ -365,6 +401,8 @@ services:
       cart-service:
         condition: service_healthy
       order-service:
+        condition: service_healthy
+      payment-service:
         condition: service_healthy
     networks: [foodflow]
 

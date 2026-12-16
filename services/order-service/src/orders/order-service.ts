@@ -2,7 +2,8 @@ import { AppError, type CallContext, ConflictError, NotFoundError } from "@foodf
 import type { Logger } from "@foodflow/logger";
 import type { AddressClient, CartClient, CartLine, ItemClient, RestaurantClient } from "../dependencies/clients.js";
 import type { IdempotentCompletion, OrderRecord, OrderRepository, OrderSummary, Page, Viewer } from "./order-repository.js";
-import type { CancelInput, CreateOrderInput, ListQuery } from "./schemas.js";
+import type { OrderStatus } from "../generated/prisma/client.js";
+import type { CancelInput, CreateOrderInput, ListQuery, PaymentStatusInput } from "./schemas.js";
 import { canTransition } from "./transitions.js";
 
 export interface CheckoutDeps {
@@ -99,6 +100,51 @@ export class OrderService {
     return this.orders.listForCustomer(customerId, query);
   }
 
+  /** For internal callers: no ownership filter, they are services, not users. */
+  async getInternal(id: string): Promise<OrderRecord> {
+    const order = await this.orders.findById(id);
+    if (!order) throw new NotFoundError("Order", id);
+    return order;
+  }
+
+  /**
+   * payment-service reports where the money stands (5.4). The actor is SYSTEM:
+   * a service reacting to a PSP, not a user. The report is IDEMPOTENT BY STATE:
+   * the same report twice yields the same answer and no second write, so the
+   * caller may repeat a timed-out call blindly. Phase 6 turns these calls into
+   * events, which arrive at least once; this handler already copes.
+   *
+   *   PENDING    CREATED -> PAYMENT_PENDING, and the payment id is attached
+   *   SUCCEEDED  PAYMENT_PENDING -> PAID
+   *   FAILED     PAYMENT_PENDING -> PAYMENT_FAILED
+   *
+   * A report that contradicts the order (PAID but "it failed"; CANCELLED but
+   * "it succeeded", the money arrived after the customer cancelled) is a 409
+   * the caller must deal with, not a silent no-op: that second case is where
+   * a refund is born (5.6). A lost compare-and-set race is re-read and
+   * re-decided here, at the layer that can, up to three times.
+   */
+  async applyPaymentStatus(id: string, input: PaymentStatusInput): Promise<OrderRecord> {
+    const { paymentId, status } = input;
+    const target = PAYMENT_TARGET[status];
+    for (let round = 1; ; round += 1) {
+      const order = await this.getInternal(id);
+      if (order.paymentId !== null && order.paymentId !== paymentId) {
+        throw new ConflictError("PAYMENT_MISMATCH", "Another payment is attached to this order", { orderId: id, paymentId: order.paymentId });
+      }
+      if (order.paymentId === paymentId && alreadyApplied(order.status, status)) return order;
+      if (!canTransition(order.status, target, "SYSTEM")) {
+        throw new ConflictError("INVALID_STATUS_TRANSITION", `An order in state ${order.status} cannot move to ${target}`, { from: order.status, to: target });
+      }
+      try {
+        return await this.orders.transition(id, { status: order.status, version: order.version }, target, { id: null, role: "SYSTEM" }, `payment ${status.toLowerCase()}`, { paymentId });
+      } catch (err) {
+        if (round >= 3 || !(err instanceof ConflictError && err.code === "ORDER_MODIFIED")) throw err;
+        this.logger.info({ orderId: id, paymentId, round }, "payment status lost a write race, re-reading");
+      }
+    }
+  }
+
   /**
    * Read, decide against the table, then compare-and-set on (status, version).
    * A concurrent write between our read and our write is a 409, not a lost
@@ -116,6 +162,23 @@ export class OrderService {
     }
     return this.orders.transition(id, { status: order.status, version: order.version }, "CANCELLED", { id: viewer.id, role: viewer.role }, input.reason ?? "cancelled by customer");
   }
+}
+
+const PAYMENT_TARGET: Record<PaymentStatusInput["status"], OrderStatus> = { PENDING: "PAYMENT_PENDING", SUCCEEDED: "PAID", FAILED: "PAYMENT_FAILED" };
+
+/** States an order can only be in if a SUCCEEDED report was applied earlier (money taken, not refunded). */
+const SETTLED_AS_PAID: ReadonlySet<OrderStatus> = new Set(["PAID", "ACCEPTED", "REJECTED", "PREPARING", "READY_FOR_PICKUP", "PARTNER_ASSIGNED", "PICKED_UP", "DELIVERED"]);
+
+/**
+ * Has this report, for the payment already attached to the order, been applied?
+ * PENDING: attaching the id IS the application, whatever happened since.
+ * SUCCEEDED: only if the order shows the money was taken; a CANCELLED order
+ * with this payment attached must NOT absorb a late "succeeded" silently.
+ */
+function alreadyApplied(current: OrderStatus, report: PaymentStatusInput["status"]): boolean {
+  if (report === "PENDING") return true;
+  if (report === "SUCCEEDED") return SETTLED_AS_PAID.has(current);
+  return current === "PAYMENT_FAILED";
 }
 
 /** A parsed If-Match header: either any version (`*`) or a set of versions the client has seen. */

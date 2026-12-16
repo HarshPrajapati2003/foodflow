@@ -35,6 +35,11 @@ stateDiagram-v2
   CANCELLED --> REFUND_PENDING : if money was taken
 ```
 
+Where we are (Milestone 5.4): the payment edges are live, driven synchronously. payment-service calls
+`POST /internal/orders/:id/payment` with PENDING before charging and SUCCEEDED / FAILED after; order-service
+applies them as the SYSTEM actor, idempotent by state. Phase 6 replaces those two calls with the events named on
+the edges above; the handler stays the same.
+
 Note: `PARTNER_ASSIGNED` and `PREPARING`/`READY_FOR_PICKUP` are really two parallel sub-states (kitchen progress
 and logistics progress). We model a single primary `status` for the customer plus a separate `delivery_status`
 column. That avoids a combinatorial explosion of states.

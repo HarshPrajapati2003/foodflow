@@ -387,6 +387,50 @@ production; `pnpm db:check` confirms the final state matches `schema.prisma`. ng
 weak (`W/"n"`) on the wire; `parseIfMatch` compares versions and ignores the marker, a documented deviation
 from RFC 9110's strong-comparison rule for `If-Match`.
 
+## ADR-031: Payment-service with one payment per order, a PSP behind an interface, our id as its idempotency key, order updates idempotent by state
+
+**Context.** Phase 5's goal is "place → pay → accept, synchronously, with idempotency". 5.4 takes the money: a
+second service, a provider we do not control, and the first cross-service WRITE (order-service must learn the
+outcome). Every step can fail or time out, and with money "do it twice" is the worst outcome of all.
+**Options.** Payment logic inside order-service vs its own service; the mock PSP as a separate container vs an
+in-process adapter behind an interface; order-service orchestrating (`POST /orders/:id/pay`) vs payment-service
+driving the order through internal endpoints; one payment row per order (unique) vs a row per attempt; the
+Idempotency-Key completed inside a transaction (as checkout does) vs by the middleware; a declined card as 201 with
+status FAILED vs 402; `InternalClient` retrying POSTs never vs always vs only with a key; the idempotency
+middleware copied into payment-service vs lifted to `@foodflow/common`.
+**Decision.** `payment-service :4007` owns `payment_db`. `POST /payments { orderId, paymentMethod }` (CUSTOMER,
+`Idempotency-Key` required) runs a RESUMABLE sequence: read the order via `GET /internal/orders/:id` (amount,
+currency, owner and state are the order's, never the client's); find-or-create the payment (`payments.order_id`
+UNIQUE); report PENDING to `POST /internal/orders/:id/payment` (CREATED → PAYMENT_PENDING, actor SYSTEM, attaches
+`orders.payment_id`); charge the `PaymentProvider` with the payment id as the PSP's idempotency key; settle by
+compare-and-set on (INITIATED, version); report SUCCEEDED / FAILED (→ PAID / PAYMENT_FAILED); stamp
+`order_notified_at`. Declined → 402 `PAYMENT_DECLINED` (stored, replayed). PSP silent → 503 `PSP_UNAVAILABLE`
+(the client's key is released, the row stays INITIATED, the retry resumes with the same PSP key). order-service
+down → 503. The order refusing a SUCCEEDED report → 409 `ORDER_NOT_PAYABLE`, logged at error as refund-required,
+row left un-acknowledged. The internal report is idempotent BY STATE: the same report again is the same answer
+and no write; a contradicting one is 409. `InternalClient.post` retries only when given an idempotency key and
+surfaces any 4xx as `UpstreamRejectedError`. The middleware, fingerprint, store interface and an in-memory store
+moved to `@foodflow/common`; each service keeps its own Prisma store. `MockPsp` is in-process, decides from the
+method token (`pm_card_ok`, `pm_card_declined`, `pm_card_insufficient_funds`, `pm_psp_unavailable`,
+`pm_psp_flaky`) and is idempotent on its key. Gateway: `/payments` POST is CUSTOMER-only; `PAYMENT_SERVICE_URL`.
+The migrator covers six databases; `orders.payment_id` arrived as one nullable migration.
+**Why.** Its own service because money needs its own ledger, audit trail and blast radius (ADR-001). Payment-service
+drives the order because it is the party that learns the outcome: in Phase 6 its two reports become
+`payment.pending` / `payment.succeeded` / `payment.failed` events and nothing else moves. One row per order because
+PAYMENT_FAILED is terminal in the state machine, so a second attempt is a new order; that unique index is a
+referee stronger than any client key, which is why the Idempotency-Key can be completed by the middleware here: a
+crash between row and response cannot create a second payment. PENDING before charging so a crash between the two
+leaves the order naming the payment that may hold its money. 402 because a declined card is THE answer to that
+attempt. POST retried only with a key because a blind retry of a command is how cards get charged twice. In-process
+mock because the boundary that teaches is the interface, not the socket, and the token-driven behaviour gives the
+drills chaos without a chaos container. Lifted now because a second copy is the moment an abstraction is proven,
+and only the protocol because the persistence is bound to each service's generated client.
+**Consequences.** Gaps left on purpose for 5.5, 5.6 and Phase 6: money taken for an order cancelled during the charge is
+only logged (refund = 5.6); a settled payment whose order never acknowledged it heals only through the client's
+retry (a reconciliation job is Phase 6/11); the mock PSP forgets its keys on restart. A late duplicate with a NEW key
+on a paid order is 409, not a replay: replays belong to the same key. Switching payment method while an attempt is
+unsettled is 409 `PAYMENT_IN_PROGRESS`. `GET /payments?orderId=` is a list of at most one.
+
 ## ADR-011: Transactional Outbox + idempotent consumers for at-least-once delivery
 
 **Context.** The dual-write problem: writing to PostgreSQL and publishing to Kafka cannot be made atomic directly.

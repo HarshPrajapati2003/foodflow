@@ -1,5 +1,5 @@
 import type { RequestHandler, Response } from "express";
-import { AppError, ConflictError } from "@foodflow/common";
+import { AppError, ConflictError } from "../errors.js";
 import { fingerprint } from "./fingerprint.js";
 
 export type Reservation =
@@ -8,10 +8,30 @@ export type Reservation =
   | { kind: "mismatch" }
   | { kind: "completed"; status: number; body: unknown };
 
+/**
+ * Where reservations live. Each service brings its own (a Prisma table in its
+ * own database, so a completion can join the service's transaction when it
+ * must); tests use InMemoryIdempotencyStore. The PROTOCOL below is shared; the
+ * persistence is not, because it is bound to each service's generated client.
+ */
 export interface IdempotencyStore {
   reserve(input: { customerId: string; key: string; fingerprint: string }): Promise<Reservation>;
   complete(id: string, leaseToken: string, status: number, body: unknown): Promise<boolean>;
   release(id: string, leaseToken: string): Promise<boolean>;
+}
+
+/** Tuning every store takes. */
+export interface IdempotencyOptions {
+  /** How long a completed key keeps replaying. Stripe uses 24 h; the client should mint a new key per attempt anyway. */
+  ttlMs: number;
+  /**
+   * How long an IN_PROGRESS reservation is trusted. If the process that
+   * reserved it died mid-request, the next retry takes the lease over after
+   * this long instead of being told "in progress" until the key expires.
+   * Must exceed the slowest honest request (all upstream timeouts x attempts).
+   */
+  leaseMs: number;
+  now?: () => Date;
 }
 
 /** What a handler needs to complete the key inside its own transaction. */
@@ -42,6 +62,9 @@ const KEY_PATTERN = /^[A-Za-z0-9_.:-]{8,128}$/;
  *   - the client mints a key per ATTEMPT (not per order, not per session);
  *   - a retry sends the SAME key with the SAME body;
  *   - the server stores the first outcome and replays it to every retry.
+ *
+ * Born in order-service (5.2) for checkout; moved here in 5.4 when
+ * payment-service became the second caller that must never run twice.
  *
  * Must run after requireUser (the key is scoped per customer) and after
  * validate (a 400 body should not burn a key). Outcomes:
@@ -94,7 +117,7 @@ export function idempotent(store: IdempotencyStore): RequestHandler {
     }) as typeof res.json;
 
     res.on("finish", () => {
-      if (lease.completed) return; // completed inside the order transaction
+      if (lease.completed) return; // completed inside the handler's own transaction
       const outcome = res.statusCode < 500 ? store.complete(lease.id, lease.leaseToken, res.statusCode, sentBody ?? null) : store.release(lease.id, lease.leaseToken);
       outcome.catch((err: unknown) => req.log.error({ err, idempotencyKey: key }, "idempotency key not finalised"));
     });

@@ -24,3 +24,15 @@ export {
   type CircuitSnapshot,
 } from "./resilience/circuit-breaker.js";
 export { RetryBudget, type RetryBudgetOptions } from "./resilience/retry-budget.js";
+export { canonicalize, fingerprint } from "./idempotency/fingerprint.js";
+export {
+  idempotent,
+  leaseOf,
+  IDEMPOTENCY_KEY_HEADER,
+  IDEMPOTENCY_REPLAYED_HEADER,
+  type IdempotencyLease,
+  type IdempotencyOptions,
+  type IdempotencyStore,
+  type Reservation,
+} from "./idempotency/idempotency.js";
+export { InMemoryIdempotencyStore } from "./idempotency/memory-store.js";

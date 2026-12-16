@@ -1047,4 +1047,67 @@ tag and ignores the `W/` marker: the validator means "same version of the order"
 that is what the client is really asserting. A documented, deliberate deviation. Found only because the
 end-to-end drill runs through nginx and the unit tests do not.
 
+### Lift the protocol, not the persistence (Milestone 5.4)
+The idempotency middleware was born in order-service. Payment-service needed exactly the same thing, and a
+second copy is the moment an abstraction is proven: it has two callers and no service-specific line. So the
+middleware, the fingerprint and the store INTERFACE moved to `@foodflow/common`, with an in-memory store
+for tests. What did not move is the Postgres store: it is bound to each service's generated Prisma client
+and database, and order-service completes its key inside the order transaction while payment-service does
+not. Shared code should be the part that is identical by nature, not the part that happens to look alike.
+
+### Two kinds of idempotency: the key you mint and the key the domain already has
+Checkout has no natural key: two orders from the same cart are legal, so only the client's Idempotency-Key
+can say "this is the same attempt", and it had to be completed inside the order's transaction (5.2).
+Payment has a natural key: one payment per order, because PAYMENT_FAILED is terminal and a second attempt is
+a new order. `payments.order_id UNIQUE` is then the referee, stronger than any client key, and the
+Idempotency-Key is demoted to a convenience that replays the answer. That is why payment-service's handler
+never touches its key: the middleware completes it after the response, and a crash in between cannot create
+a second payment, only a second reply.
+
+### Your id is the PSP's idempotency key
+Every real PSP accepts an idempotency key on a charge, for the reason 5.2 taught: a timed-out charge is an
+unknown outcome, and the only safe retry is one the PSP can recognise. FoodFlow sends its payment id. So
+however many times the charge line runs for one payment (a retry after a timeout, two concurrent attempts,
+a resumed row after a crash), the card moves once and the PSP replays the same answer. The mock imitates
+precisely this, and the drill proves it with `pm_psp_flaky`: one 503, one retry, one payment, one charge.
+
+### Tell the order before you charge, and after
+The sequence is: row, report PENDING, charge, settle, report the outcome. PENDING goes BEFORE the charge on
+purpose. If the process dies between the two, the order already names the payment that may hold its money,
+so nobody starts a second one, and the next attempt resumes from the row. Every step is either a no-op the
+second time (unique insert, by-state report, PSP key) or a compare-and-set (settle), so the sequence can be
+re-entered from any point. A payment is a small state machine that drives itself to completion; the
+client's retry is merely what turns the crank.
+
+### Idempotent by state: the same report twice is one answer
+`POST /internal/orders/:id/payment` reads the order and asks "has this report, for this payment, been
+applied?" If yes it answers with the order and writes nothing; if the report contradicts the order (PAID but
+"it failed", CANCELLED but "it succeeded") it is a 409; otherwise it transitions with the version
+compare-and-set and re-reads on a lost race. No key table, no stored response: the order's own state is the
+memory. This is the shape every event consumer will need in Phase 6, where delivery is at least once and
+"twice" is Tuesday. The two reports of 5.4 are those events, delivered by HTTP for now.
+
+### A POST may be retried only when the retry is provably safe
+`InternalClient` retried GET and DELETE because they are idempotent by definition. A POST is not, so a
+timeout on one gets a single attempt: the outcome is unknown and a second attempt could do the thing twice.
+It is retried only when the caller supplies an idempotency key, which is the caller's statement that the
+callee either stores the first outcome under it or converges on repeat. Any 4xx on a POST is an answer the
+caller must interpret (`UpstreamRejectedError` carries the callee's envelope), not a contract bug as it is
+for a GET: "that order cannot be paid" is a legitimate thing for a command to hear.
+
+### A declined card is an answer; a silent PSP is not
+Declined → 402 with the reason, the payment FAILED, the order PAYMENT_FAILED, the Idempotency-Key completed
+so the retry replays the 402: the customer orders again. PSP silent → 503, the key released, the payment
+left INITIATED, the order left PAYMENT_PENDING: the retry resumes and the PSP, seeing the same key, charges
+at most once. Same rule as 5.2 ("which outcomes are answers"), now with money on the line, and the same
+rule for a dead order-service: nobody said anything, so nothing is final.
+
+### The pain we signed up for
+The roadmap promised a synchronous saga "to feel the pain", and here it is. If the customer cancels while
+the PSP is charging, the money is taken and the order is CANCELLED; nothing in 5.4 can undo that, only
+log it loudly and leave the row un-acknowledged for a refund (5.6). If order-service is down when the
+outcome is reported, the payment says SUCCEEDED and the order says PAYMENT_PENDING until the client happens
+to retry; nothing reconciles on its own yet. Two services, one PSP, four network calls, and already two
+places where the truth is split. Phase 6 exists because of this paragraph.
+
 *(entries continue as we build)*

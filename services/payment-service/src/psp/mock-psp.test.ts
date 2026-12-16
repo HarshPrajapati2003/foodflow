@@ -1,0 +1,34 @@
+import { describe, expect, it } from "vitest";
+import { MockPsp } from "./mock-psp.js";
+import { PspUnavailableError } from "./provider.js";
+
+const ctx = { requestId: "r1" };
+const req = (paymentMethod: string, idempotencyKey = "pay-1") => ({ idempotencyKey, amountMinor: 27900, currency: "INR", paymentMethod });
+
+describe("MockPsp", () => {
+  it("decides from the payment method token", async () => {
+    const psp = new MockPsp();
+    expect(await psp.charge(req("pm_card_ok"), ctx)).toEqual({ outcome: "succeeded", providerRef: "ch_mock_pay1" });
+    expect(await psp.charge(req("pm_card_declined", "k2"), ctx)).toMatchObject({ outcome: "declined", code: "card_declined" });
+    expect(await psp.charge(req("pm_card_insufficient_funds", "k3"), ctx)).toMatchObject({ outcome: "declined", code: "insufficient_funds" });
+    expect(await psp.charge(req("pm_whatever", "k4"), ctx)).toMatchObject({ outcome: "declined", code: "invalid_payment_method" });
+    await expect(psp.charge(req("pm_psp_unavailable", "k5"), ctx)).rejects.toBeInstanceOf(PspUnavailableError);
+    expect(psp.stats).toEqual({ calls: 5, charges: 1 });
+  });
+
+  it("is idempotent on the key: a repeated call replays the stored answer and never charges twice", async () => {
+    const psp = new MockPsp();
+    const first = await psp.charge(req("pm_card_ok"), ctx);
+    const again = await psp.charge(req("pm_card_ok"), ctx);
+    expect(again).toEqual(first);
+    expect(psp.stats).toEqual({ calls: 2, charges: 1 });
+  });
+
+  it("a failure to answer stores nothing, so the retry with the same key is a fresh decision (flaky: once)", async () => {
+    const psp = new MockPsp();
+    await expect(psp.charge(req("pm_psp_flaky"), ctx)).rejects.toBeInstanceOf(PspUnavailableError);
+    expect(await psp.charge(req("pm_psp_flaky"), ctx)).toMatchObject({ outcome: "succeeded" });
+    expect(await psp.charge(req("pm_psp_flaky"), ctx)).toMatchObject({ outcome: "succeeded" });
+    expect(psp.stats).toEqual({ calls: 3, charges: 1 });
+  });
+});

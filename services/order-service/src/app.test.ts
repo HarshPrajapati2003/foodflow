@@ -2,9 +2,8 @@ import { randomUUID } from "node:crypto";
 import request from "supertest";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createLogger } from "@foodflow/logger";
-import { ServiceUnavailableError } from "@foodflow/common";
+import { fingerprint, ServiceUnavailableError } from "@foodflow/common";
 import { createApp } from "./app.js";
-import { fingerprint } from "./idempotency/fingerprint.js";
 import { IdempotencyRepository } from "./idempotency/idempotency-repository.js";
 import { OrderRepository } from "./orders/order-repository.js";
 import { createDb } from "./db.js";
@@ -352,5 +351,84 @@ describe("ETag / If-Match on orders (5.3 optimistic locking over HTTP)", () => {
     expect((await request(app).post(`/orders/${other}/cancel`).set(as(alice)).set("If-Match", "*").send({})).status).toBe(200);
     const third = await place();
     expect((await request(app).post(`/orders/${third}/cancel`).set(as(alice)).send({})).status).toBe(200);
+  });
+});
+
+describe("internal order endpoints for payment-service (5.4)", () => {
+  const paymentId = "0193e9c0-0000-7000-8000-0000000000e1";
+  const otherPayment = "0193e9c0-0000-7000-8000-0000000000e2";
+  const place = async () => {
+    const res = await request(app).post("/orders").set(idem()).set(as(alice)).send({ addressId: home });
+    expect(res.status).toBe(201);
+    return res.body.data.order.id as string;
+  };
+  const report = (id: string, status: string, pid = paymentId) => request(app).post(`/internal/orders/${id}/payment`).send({ paymentId: pid, status });
+
+  it("GET /internal/orders/:id is the charging view: no identity needed, no address, 404 for unknown", async () => {
+    const id = await place();
+    const res = await request(app).get(`/internal/orders/${id}`);
+    expect(res.status).toBe(200);
+    expect(res.body.data.order).toEqual({ id, customerId: alice, restaurantId: r1, status: "CREATED", currency: "INR", totalMinor: 28700, paymentId: null, version: 0 });
+    expect(res.headers["cache-control"]).toBe("no-store");
+    expect((await request(app).get(`/internal/orders/${randomUUID()}`)).status).toBe(404);
+  });
+
+  it("PENDING then SUCCEEDED walk the order to PAID as SYSTEM, attaching the payment id and two history rows", async () => {
+    const id = await place();
+    const pending = await report(id, "PENDING");
+    expect(pending.status).toBe(200);
+    expect(pending.body.data.order).toMatchObject({ status: "PAYMENT_PENDING", paymentId, version: 1 });
+
+    const paid = await report(id, "SUCCEEDED");
+    expect(paid.body.data.order).toMatchObject({ status: "PAID", paymentId, version: 2 });
+    const full = (await request(app).get(`/orders/${id}`).set(as(alice))).body.data.order;
+    expect(full.history.map((h: { from: string | null; to: string; actorRole: string; actorId: string | null; reason: string }) => [h.from, h.to, h.actorRole, h.actorId, h.reason])).toEqual([
+      [null, "CREATED", "CUSTOMER", alice, "checkout"],
+      ["CREATED", "PAYMENT_PENDING", "SYSTEM", null, "payment pending"],
+      ["PAYMENT_PENDING", "PAID", "SYSTEM", null, "payment succeeded"],
+    ]);
+    expect((await request(app).get(`/orders/${id}`).set(as(alice))).headers["etag"]).toBe('"2"');
+  });
+
+  it("is idempotent by state: repeating a report changes nothing and answers the same; FAILED is terminal", async () => {
+    const id = await place();
+    await report(id, "PENDING");
+    const again = await report(id, "PENDING");
+    expect(again.status).toBe(200);
+    expect(again.body.data.order).toMatchObject({ status: "PAYMENT_PENDING", version: 1 });
+
+    expect((await report(id, "FAILED")).body.data.order).toMatchObject({ status: "PAYMENT_FAILED", version: 2 });
+    expect((await report(id, "FAILED")).body.data.order).toMatchObject({ status: "PAYMENT_FAILED", version: 2 });
+    expect((await report(id, "PENDING")).body.data.order.version).toBe(2); // a late "pending" is absorbed: the id was attached long ago
+    expect((await request(app).get(`/orders/${id}`).set(as(alice))).body.data.order.history).toHaveLength(3);
+  });
+
+  it("refuses a second payment id, a contradicting report, and a report on an order that never went pending", async () => {
+    const id = await place();
+    await report(id, "PENDING");
+    const mismatch = await report(id, "SUCCEEDED", otherPayment);
+    expect(mismatch.status).toBe(409);
+    expect(mismatch.body.error).toMatchObject({ code: "PAYMENT_MISMATCH", details: { orderId: id, paymentId } });
+
+    await report(id, "SUCCEEDED");
+    const contradiction = await report(id, "FAILED");
+    expect(contradiction.status).toBe(409);
+    expect(contradiction.body.error).toMatchObject({ code: "INVALID_STATUS_TRANSITION", details: { from: "PAID", to: "PAYMENT_FAILED" } });
+
+    const fresh = await place();
+    const skipped = await report(fresh, "SUCCEEDED");
+    expect(skipped.status).toBe(409);
+    expect(skipped.body.error.details).toEqual({ from: "CREATED", to: "PAID" });
+    expect((await request(app).post(`/internal/orders/${fresh}/payment`).send({ paymentId, status: "PAID" })).status).toBe(400);
+  });
+
+  it("money arriving after the customer cancelled is a 409, not a silent success (a refund is born here, 5.6)", async () => {
+    const id = await place();
+    await report(id, "PENDING");
+    expect((await request(app).post(`/orders/${id}/cancel`).set(as(alice)).send({})).status).toBe(200);
+    const late = await report(id, "SUCCEEDED");
+    expect(late.status).toBe(409);
+    expect(late.body.error.details).toEqual({ from: "CANCELLED", to: "PAID" });
+    expect((await request(app).get(`/orders/${id}`).set(as(alice))).body.data.order).toMatchObject({ status: "CANCELLED", paymentId });
   });
 });

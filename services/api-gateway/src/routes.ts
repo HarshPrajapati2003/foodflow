@@ -38,6 +38,7 @@ export function buildRoutes(
     | "MENU_SERVICE_URL"
     | "CART_SERVICE_URL"
     | "ORDER_SERVICE_URL"
+    | "PAYMENT_SERVICE_URL"
     | "AUTH_RATE_LIMIT"
     | "AUTH_RATE_LIMIT_WINDOW_SECONDS"
   >,
@@ -107,6 +108,10 @@ export function buildRoutes(
     // Orders: any signed-in role may call; the service decides who sees or
     // changes which order (customer = own orders, owner = own restaurant's).
     { prefix: "/orders", target: env.ORDER_SERVICE_URL, auth: "required" },
+    // Payments: only customers pay (coarse check here, re-checked by the
+    // service); reads are ownership-scoped by the service, admins excepted.
+    { prefix: "/payments", target: env.PAYMENT_SERVICE_URL, methods: ["POST"], auth: "required", roles: ["CUSTOMER"] },
+    { prefix: "/payments", target: env.PAYMENT_SERVICE_URL, auth: "required" },
     // NOTE: no "/internal" prefix anywhere. Service-to-service endpoints are
     // unreachable from outside by construction, not by an allow/deny rule.
   ];

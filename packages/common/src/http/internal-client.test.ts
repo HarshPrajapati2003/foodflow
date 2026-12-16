@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { UpstreamRejectedError } from "../errors.js";
 import { InternalClient, type InternalClientOptions } from "./internal-client.js";
 
 /**
@@ -134,5 +135,43 @@ describe("InternalClient", () => {
   it("invalid JSON from a 200 is a failure of that attempt", async () => {
     const { client } = build([{ status: 200, text: "<html>" }, { status: 200, body: { ok: 1 } }]);
     expect(await client.get("/x", ctx)).toEqual({ ok: 1 });
+  });
+});
+
+describe("InternalClient.post (5.4)", () => {
+  it("sends the body as JSON, returns the parsed answer, and is NOT retried without an idempotency key", async () => {
+    const { client, calls } = build([{ status: 201, body: { data: { payment: 1 } } }]);
+    expect(await client.post("/internal/payments", { orderId: "o1" }, ctx)).toEqual({ data: { payment: 1 } });
+    expect(calls[0]?.method).toBe("POST");
+    expect(calls[0]?.headers["content-type"]).toBe("application/json");
+    expect(calls[0]?.headers["idempotency-key"]).toBeUndefined();
+
+    const blind = build(["timeout", { status: 201 }]);
+    await expect(blind.client.post("/x", {}, ctx)).rejects.toMatchObject({ statusCode: 503, message: "dep TimeoutError after 1 attempt(s)" });
+    expect(blind.calls).toHaveLength(1); // the outcome is unknown; a second attempt could do it twice
+    expect(blind.client.snapshot().circuit.consecutiveFailures).toBe(1); // still a failure for the breaker
+  });
+
+  it("with an idempotency key the header is sent and failures are retried like a GET", async () => {
+    const { client, calls, delays } = build(["timeout", 503, { status: 200, body: { ok: true } }]);
+    expect(await client.post("/x", { a: 1 }, { ...ctx, idempotencyKey: "pay-1" })).toEqual({ ok: true });
+    expect(calls).toHaveLength(3);
+    expect(calls.every((c) => c.headers["idempotency-key"] === "pay-1")).toBe(true);
+    expect(delays).toEqual([50, 100]);
+  });
+
+  it("a 4xx (404 included) is an UpstreamRejectedError carrying the callee's answer: not retried, not a breaker failure", async () => {
+    const { client, calls } = build([{ status: 409, body: { error: { code: "ORDER_NOT_PAYABLE", message: "nope", details: { status: "PAID" } } } }]);
+    const err = await client.post("/x", {}, { ...ctx, idempotencyKey: "k" }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(UpstreamRejectedError);
+    expect(err).toMatchObject({ statusCode: 502, code: "UPSTREAM_REJECTED", dependency: "dep", status: 409 });
+    expect((err as UpstreamRejectedError).upstream).toEqual({ code: "ORDER_NOT_PAYABLE", message: "nope", details: { status: "PAID" } });
+    expect(calls).toHaveLength(1);
+    expect(client.snapshot().circuit.consecutiveFailures).toBe(0);
+
+    const missing = build([{ status: 404, text: "not json" }]);
+    const notFound = await missing.client.post("/x", {}, ctx).catch((e: unknown) => e);
+    expect(notFound).toMatchObject({ status: 404 });
+    expect((notFound as UpstreamRejectedError).upstream).toBeUndefined();
   });
 });

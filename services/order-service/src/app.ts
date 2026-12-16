@@ -8,9 +8,11 @@ import {
   requestLogger,
   userContext,
   type HealthCheck,
+  type IdempotencyOptions,
 } from "@foodflow/common";
 import type { Db } from "./db.js";
-import { IdempotencyRepository, type IdempotencyOptions } from "./idempotency/idempotency-repository.js";
+import { IdempotencyRepository } from "./idempotency/idempotency-repository.js";
+import { internalRouter } from "./orders/internal-router.js";
 import type { CheckoutDeps } from "./orders/order-service.js";
 import { OrderRepository } from "./orders/order-repository.js";
 import { orderRouter } from "./orders/order-router.js";
@@ -48,6 +50,8 @@ export function createApp(deps: AppDeps): Express {
 
   const service = new OrderService(new OrderRepository(deps.db), deps.clients, { deliveryFeeMinor: deps.deliveryFeeMinor }, deps.logger);
   app.use("/orders", orderRouter(service, new IdempotencyRepository(deps.db, deps.idempotency)));
+  // Private-network only (no gateway route for "/internal"): payment-service reads an order and reports where the money stands.
+  app.use("/internal", internalRouter(service));
 
   app.use(notFoundHandler());
   app.use(errorHandler(deps.logger));

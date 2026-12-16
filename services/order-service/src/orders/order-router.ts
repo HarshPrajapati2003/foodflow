@@ -1,6 +1,5 @@
 import { Router } from "express";
-import { requireRole, requireUser, validate } from "@foodflow/common";
-import { idempotent, type IdempotencyStore, leaseOf } from "../idempotency/idempotency.js";
+import { idempotent, type IdempotencyStore, leaseOf, requireRole, requireUser, validate } from "@foodflow/common";
 import type { OrderRecord } from "./order-repository.js";
 import { etagOf, type OrderService, parseIfMatch } from "./order-service.js";
 import { type CancelInput, cancelSchema, type CreateOrderInput, createOrderSchema, idParams, type ListQuery, listQuery } from "./schemas.js";

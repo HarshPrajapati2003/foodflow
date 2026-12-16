@@ -80,6 +80,11 @@ export class OrderRepository {
     });
   }
 
+  /** No viewer: for internal callers (payment-service), which are trusted to name any order. */
+  findById(id: string): Promise<OrderRecord | null> {
+    return this.db.order.findUnique({ where: { id }, include: withChildren });
+  }
+
   /** Customers see their own orders; admins see all. (Restaurant owners get their queue in 5.5.) */
   findForViewer(id: string, viewer: Viewer): Promise<OrderRecord | null> {
     return this.db.order.findFirst({
@@ -113,14 +118,22 @@ export class OrderRepository {
    * changes only; the version catches every write, including the ones 5.4
    * adds (payment id, partner id) that leave the status untouched. The
    * history row is written in the same transaction, so audit and state
-   * cannot disagree.
+   * cannot disagree. `patch` carries the columns a transition sets besides
+   * the status (5.4: the payment id); they ride the same compare-and-set.
    */
-  transition(id: string, expected: { status: OrderStatus; version: number }, to: OrderStatus, actor: { id: string | null; role: string }, reason?: string): Promise<OrderRecord> {
+  transition(
+    id: string,
+    expected: { status: OrderStatus; version: number },
+    to: OrderStatus,
+    actor: { id: string | null; role: string },
+    reason?: string,
+    patch: { paymentId?: string } = {},
+  ): Promise<OrderRecord> {
     const { status: from, version } = expected;
     return this.db.$transaction(async (tx) => {
       const { count } = await tx.order.updateMany({
         where: { id, status: from, version },
-        data: { status: to, version: { increment: 1 } },
+        data: { status: to, version: { increment: 1 }, ...patch },
       });
       if (count === 0) {
         throw new ConflictError("ORDER_MODIFIED", "The order changed while you were looking at it; refresh and try again", { expectedStatus: from, expectedVersion: version });

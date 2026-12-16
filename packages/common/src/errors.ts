@@ -79,3 +79,37 @@ export class ServiceUnavailableError extends AppError {
 export function isAppError(err: unknown): err is AppError {
   return err instanceof AppError;
 }
+
+/**
+ * A dependency answered one of OUR POSTs with a 4xx. That is an answer, not
+ * an outage: "that order cannot be paid", "no such order". Never retried and
+ * never counted by the circuit breaker. The calling service is expected to
+ * catch it and decide what it means for ITS client; if it does not, the
+ * error handler turns it into a 502, "a service behind me refused and I did
+ * not expect that", which is a contract bug worth noticing.
+ */
+export class UpstreamRejectedError extends AppError {
+  constructor(
+    public readonly dependency: string,
+    public readonly status: number,
+    public readonly body: unknown,
+  ) {
+    const upstream = UpstreamRejectedError.envelopeOf(body);
+    super(502, "UPSTREAM_REJECTED", `${dependency} answered ${status}${upstream ? ` ${upstream.code}` : ""}`, {
+      dependency,
+      status,
+      ...(upstream ? { upstream } : {}),
+    });
+  }
+
+  /** The dependency's own error envelope, when it sent one in FoodFlow's shape. */
+  get upstream(): { code: string; message: string; details?: unknown } | undefined {
+    return UpstreamRejectedError.envelopeOf(this.body);
+  }
+
+  private static envelopeOf(body: unknown): { code: string; message: string; details?: unknown } | undefined {
+    const err = (body as { error?: { code?: unknown; message?: unknown; details?: unknown } } | null)?.error;
+    if (!err || typeof err.code !== "string" || typeof err.message !== "string") return undefined;
+    return err.details === undefined ? { code: err.code, message: err.message } : { code: err.code, message: err.message, details: err.details };
+  }
+}

@@ -1,0 +1,81 @@
+// Payment Service owns payment_db: the money side of an order. ONE payment per
+// order, enforced by the unique index on order_id: that index is the referee
+// that makes "pay for this order" safe to repeat whatever the client, the
+// network or a crash does halfway. Amount and currency are copied from the
+// order at the moment of payment and never taken from the client. The order
+// id points at order_db by value only: no cross-database foreign keys, ever.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// INITIATED: we have a row and may or may not have asked the PSP yet (a crash
+// leaves it here; the next attempt resumes). SUCCEEDED / FAILED: the PSP gave
+// an answer, recorded by compare-and-set. Refunds (5.6) add states here.
+enum PaymentStatus {
+  INITIATED
+  SUCCEEDED
+  FAILED
+}
+
+model Payment {
+  id              String        @id @default(uuid(7)) @db.Uuid
+  orderId         String        @unique @map("order_id") @db.Uuid
+  customerId      String        @map("customer_id") @db.Uuid
+  amountMinor     Int           @map("amount_minor")
+  currency        String        @db.Char(3)
+  // The token the client chose (a real PSP hands these out; the mock reads
+  // its behaviour from it). Kept so a resumed attempt charges the same thing.
+  paymentMethod   String        @map("payment_method") @db.VarChar(64)
+  status          PaymentStatus @default(INITIATED)
+  provider        String        @db.VarChar(20)
+  // The PSP's own id for the charge: what a refund (5.6) and a dispute refer to.
+  providerRef     String?       @map("provider_ref") @db.VarChar(64)
+  failureCode     String?       @map("failure_code") @db.VarChar(40)
+  failureMessage  String?       @map("failure_message") @db.VarChar(200)
+  // When order-service acknowledged the outcome. NULL on a settled payment means
+  // the order does not know yet (it was down, or it refused): the rows a
+  // reconciliation job, and 5.6's refunds, will look for.
+  orderNotifiedAt DateTime?     @map("order_notified_at") @db.Timestamptz(3)
+  // Optimistic lock (as on orders, 5.3): every write is a compare-and-set.
+  version         Int           @default(0)
+  createdAt       DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt       DateTime      @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  // "my payments", newest first (uuid v7 ids are time-ordered).
+  @@index([customerId, id])
+  @@map("payments")
+}
+
+// The Idempotency-Key protocol (5.2, shared since 5.4): one row per
+// (customer, key). Here the key is a CONVENIENCE for replaying the answer;
+// the referee against a double charge is the unique order_id above, so the
+// key is completed by the middleware after the response, not inside a
+// transaction (contrast order-service, where the order has no natural key).
+enum IdempotencyState {
+  IN_PROGRESS
+  COMPLETED
+}
+
+model IdempotencyKey {
+  id             String           @id @default(uuid(7)) @db.Uuid
+  customerId     String           @map("customer_id") @db.Uuid
+  key            String           @db.VarChar(128)
+  fingerprint    String           @db.Char(64)
+  state          IdempotencyState @default(IN_PROGRESS)
+  leaseToken     String           @map("lease_token") @db.Uuid
+  responseStatus Int?             @map("response_status")
+  responseBody   Json?            @map("response_body")
+  createdAt      DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt      DateTime         @updatedAt @map("updated_at") @db.Timestamptz(3)
+  expiresAt      DateTime         @map("expires_at") @db.Timestamptz(3)
+
+  @@unique([customerId, key])
+  @@index([expiresAt])
+  @@map("idempotency_keys")
+}

@@ -1,5 +1,5 @@
 import type { Logger } from "@foodflow/logger";
-import { ServiceUnavailableError } from "../errors.js";
+import { ServiceUnavailableError, UpstreamRejectedError } from "../errors.js";
 import { CircuitBreaker } from "../resilience/circuit-breaker.js";
 import { RetryBudget } from "../resilience/retry-budget.js";
 
@@ -13,20 +13,26 @@ import { RetryBudget } from "../resilience/retry-budget.js";
  *
  *   1. A TIMEOUT per attempt. Slow is down. (Unchanged from 4.3.)
  *   2. RETRIES with exponential backoff and full jitter, for GET and DELETE
- *      only: both are idempotent, so repeating one cannot create a second
- *      order or charge a card twice. POST arrives with an idempotency-key
- *      convention (Phase 5.2), never as a blind retry.
+ *      always (both are idempotent, so repeating one cannot create a second
+ *      order or charge a card twice) and for POST ONLY when the caller gives
+ *      an idempotency key (5.4): the key is sent as Idempotency-Key, and the
+ *      callee either dedups on it or is idempotent by state. A POST without a
+ *      key gets exactly one attempt: a timeout is "unknown", never "retry".
  *   3. A RETRY BUDGET: retries are capped as a fraction of recent traffic, so a
  *      dead dependency sees at most ~1.2x load instead of 3x (see retry-budget.ts).
  *   4. A CIRCUIT BREAKER: after N consecutive failures the client fails fast
  *      without calling, and sends a single probe after a cooldown.
  *
  * Mapping of outcomes, same as before:
- *   2xx        parsed JSON body
- *   404        null ("no such thing", a real answer, never retried)
- *   other 4xx  ServiceUnavailableError, NOT retried, not a breaker failure: the
- *              dependency is healthy; the contract between us is broken (a bug,
- *              logged at error so it is noticed)
+ *   2xx        parsed JSON body (204: null)
+ *   404        GET/DELETE: null ("no such thing", a real answer, never retried)
+ *   other 4xx  GET/DELETE: ServiceUnavailableError, NOT retried, not a breaker
+ *              failure: the dependency is healthy; the contract between us is
+ *              broken (a bug, logged at error so it is noticed)
+ *   any 4xx    POST: UpstreamRejectedError with the body, NOT retried, not a
+ *              breaker failure: for a command, a 404 or 409 is a business
+ *              answer the caller must interpret ("no such order", "cannot be
+ *              paid"), never a bug by definition
  *   5xx/timeout/network/bad JSON   failure: counted by the breaker, retried while
  *              budget and attempts allow, then ServiceUnavailableError (503)
  *
@@ -60,10 +66,21 @@ export interface CallContext {
   requestId: string;
 }
 
+type Method = "GET" | "DELETE" | "POST";
+
+interface Call {
+  method: Method;
+  path: string;
+  body?: unknown;
+  idempotencyKey?: string;
+  /** Whether a failed attempt may be repeated. GET/DELETE: always. POST: only with an idempotency key. */
+  retryable: boolean;
+}
+
 type Outcome<T> =
   | { kind: "ok"; body: T }
   | { kind: "not-found" }
-  | { kind: "client-error"; status: number }
+  | { kind: "client-error"; status: number; body: unknown }
   | { kind: "failure"; reason: string };
 
 export class InternalClient {
@@ -112,16 +129,34 @@ export class InternalClient {
 
   /** GET `path` (relative to baseUrl). Resolves to the parsed body, or null on 404. */
   get<T>(path: string, ctx: CallContext): Promise<T | null> {
-    return this.request<T>("GET", path, ctx);
+    return this.request<T>({ method: "GET", path, retryable: true }, ctx);
   }
 
   /** DELETE `path`. Idempotent by contract, so retried like a GET. Resolves to the body, or null on 404/204. */
   delete<T = unknown>(path: string, ctx: CallContext): Promise<T | null> {
-    return this.request<T>("DELETE", path, ctx);
+    return this.request<T>({ method: "DELETE", path, retryable: true }, ctx);
   }
 
-  private async request<T>(method: "GET" | "DELETE", path: string, ctx: CallContext): Promise<T | null> {
+  /**
+   * POST `body` (as JSON) to `path`. Resolves to the parsed body (null on 204).
+   * Any 4xx rejects with UpstreamRejectedError carrying the callee's answer.
+   *
+   * Retried ONLY when `ctx.idempotencyKey` is given. Without it a timeout
+   * leaves the outcome unknown and a second attempt could do the thing
+   * twice; with it the retry is safe by construction, because the key names
+   * the attempt: the callee either stores the first outcome under it
+   * (Idempotency-Key protocol) or converges on repeat (idempotent by state).
+   * Choosing the key is the caller's statement that one of those holds.
+   */
+  post<T = unknown>(path: string, body: unknown, ctx: CallContext & { idempotencyKey?: string }): Promise<T | null> {
+    const call: Call = { method: "POST", path, body, retryable: ctx.idempotencyKey !== undefined };
+    if (ctx.idempotencyKey !== undefined) call.idempotencyKey = ctx.idempotencyKey;
+    return this.request<T>(call, ctx);
+  }
+
+  private async request<T>(call: Call, ctx: CallContext): Promise<T | null> {
     const dep = this.opts.dependency;
+    const { method, path } = call;
     const url = new URL(path, this.opts.baseUrl);
     this.budget.recordRequest();
 
@@ -131,7 +166,7 @@ export class InternalClient {
         throw new ServiceUnavailableError(dep, `${dep} circuit is open`);
       }
 
-      const outcome = await this.attempt<T>(method, url, ctx);
+      const outcome = await this.attempt<T>(call, url, ctx);
 
       switch (outcome.kind) {
         case "ok":
@@ -141,7 +176,11 @@ export class InternalClient {
           this.breaker.recordSuccess();
           return null;
         case "client-error":
-          this.breaker.recordSuccess(); // it answered; the fault is ours
+          this.breaker.recordSuccess(); // it answered; whatever is wrong, the dependency is up
+          if (method === "POST") {
+            this.logger?.info({ dependency: dep, requestId: ctx.requestId, status: outcome.status, path }, "dependency rejected a command");
+            throw new UpstreamRejectedError(dep, outcome.status, outcome.body);
+          }
           this.logger?.error(
             { dependency: dep, requestId: ctx.requestId, status: outcome.status, path },
             "dependency rejected an internal call: contract bug",
@@ -149,11 +188,11 @@ export class InternalClient {
           throw new ServiceUnavailableError(dep, `${dep} answered ${outcome.status}`);
         case "failure": {
           this.breaker.recordFailure();
-          const canRetry = attempt < this.maxAttempts && this.budget.tryAcquire();
+          const canRetry = call.retryable && attempt < this.maxAttempts && this.budget.tryAcquire();
           if (!canRetry) {
             this.logger?.warn(
               { dependency: dep, requestId: ctx.requestId, attempt, reason: outcome.reason, budget: this.budget.snapshot() },
-              attempt < this.maxAttempts ? "internal call failed, retry budget exhausted" : "internal call failed, giving up",
+              !call.retryable ? "internal call failed, not retried (POST without idempotency key)" : attempt < this.maxAttempts ? "internal call failed, retry budget exhausted" : "internal call failed, giving up",
             );
             throw new ServiceUnavailableError(dep, `${dep} ${outcome.reason} after ${attempt} attempt(s)`);
           }
@@ -165,21 +204,25 @@ export class InternalClient {
     }
   }
 
-  private async attempt<T>(method: "GET" | "DELETE", url: URL, ctx: CallContext): Promise<Outcome<T>> {
+  private async attempt<T>(call: Call, url: URL, ctx: CallContext): Promise<Outcome<T>> {
+    const headers: Record<string, string> = { accept: "application/json", "x-request-id": ctx.requestId, "user-agent": "foodflow-internal-client" };
+    if (call.body !== undefined) headers["content-type"] = "application/json";
+    if (call.idempotencyKey !== undefined) headers["idempotency-key"] = call.idempotencyKey;
     let res: Response;
     try {
       res = await this.fetchImpl(url, {
-        method,
-        headers: { accept: "application/json", "x-request-id": ctx.requestId, "user-agent": "foodflow-internal-client" },
+        method: call.method,
+        headers,
+        ...(call.body !== undefined ? { body: JSON.stringify(call.body) } : {}),
         signal: AbortSignal.timeout(this.opts.timeoutMs),
       });
     } catch (err) {
       // TimeoutError (our AbortSignal), ECONNREFUSED, ENOTFOUND, socket reset, ...
       return { kind: "failure", reason: err instanceof Error ? err.name : "unknown error" };
     }
-    if (res.status === 404) return { kind: "not-found" };
+    if (res.status === 404 && call.method !== "POST") return { kind: "not-found" };
     if (res.status >= 500) return { kind: "failure", reason: `answered ${res.status}` };
-    if (res.status >= 400) return { kind: "client-error", status: res.status };
+    if (res.status >= 400) return { kind: "client-error", status: res.status, body: await res.json().catch(() => undefined) };
     if (res.status === 204) return { kind: "not-found" }; // no body: resolves to null, counts as success
     try {
       return { kind: "ok", body: (await res.json()) as T };

@@ -119,9 +119,9 @@ because the whole point is to learn the hard parts. We keep the *number* of serv
 | **Database** | PostgreSQL `payment_db`: `payments(id, order_id UNIQUE, amount_cents, status, provider_ref, attempts)`, `refunds`, `outbox`, `processed_events` |
 | **Redis** | None initially (idempotency is enforced by the `order_id` UNIQUE constraint, which is stronger) |
 | **Kafka** | Consumes `order.created`, `order.cancelled`. Produces `payment.succeeded`, `payment.failed`, `payment.refunded` |
-| **APIs** | `POST /payments/webhook` (mock provider callback), `GET /payments/:orderId` (internal/admin) |
+| **APIs** | `POST /payments { orderId, paymentMethod }` (Idempotency-Key required, customer), `GET /payments/:id`, `GET /payments?orderId=`; calls order-service's `GET /internal/orders/:id` and `POST /internal/orders/:id/payment` (5.4). `POST /payments/webhook` when a real provider arrives |
 | **Failure modes** | Provider takes 30 s → timeout + retry with backoff + circuit breaker. Provider succeeds but we crash → on restart, reconcile by querying provider with our idempotency key. Same `order.created` twice → UNIQUE violation → treated as success. |
-| **Mock provider** | A tiny separate container with configurable latency/failure rate so we can *inject* chaos |
+| **Mock provider** | Since 5.4: an in-process `MockPsp` behind the `PaymentProvider` interface, idempotent on its key, behaviour chosen by the method token (`pm_card_ok`, `pm_card_declined`, `pm_psp_unavailable`, `pm_psp_flaky`). A separate chaos container stays an option for Phase 10 load tests |
 
 ## 9. Delivery Service
 

@@ -1,25 +1,13 @@
 import { randomUUID } from "node:crypto";
 import type { Db } from "../db.js";
 import { Prisma } from "../generated/prisma/client.js";
-import type { IdempotencyStore, Reservation } from "./idempotency.js";
-
-export interface IdempotencyOptions {
-  /** How long a completed key keeps replaying. Stripe uses 24 h; the client should mint a new key per attempt anyway. */
-  ttlMs: number;
-  /**
-   * How long an IN_PROGRESS reservation is trusted. If the process that
-   * reserved it died mid-checkout, the next retry takes the lease over after
-   * this long instead of being told "in progress" until the key expires.
-   * Must exceed the slowest honest checkout (all upstream timeouts × attempts).
-   */
-  leaseMs: number;
-  now?: () => Date;
-}
+import type { IdempotencyOptions, IdempotencyStore, Reservation } from "@foodflow/common";
 
 const isUniqueViolation = (err: unknown): boolean => err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002";
 
 /**
- * Postgres-backed store. Why Postgres and not Redis?
+ * Postgres-backed store (the protocol itself lives in @foodflow/common since
+ * 5.4; this file is the part bound to order_db). Why Postgres and not Redis?
  *  - The reservation must be exactly-once under concurrency: the UNIQUE index
  *    on (customer_id, key) is that referee, and it is already there.
  *  - Completion happens INSIDE the order's transaction (see OrderRepository),
