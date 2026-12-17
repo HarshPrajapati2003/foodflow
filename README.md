@@ -48,7 +48,8 @@ foodflow/
     common/                      Errors, middleware, http client, utils
     config/                      Env parsing & validation (zod)
     logger/                      Pino logger with trace-id correlation
-    event-contracts/             Versioned Kafka event schemas (zod) + topic names
+    event-contracts/             Versioned Kafka event schemas (zod), envelope, topic names, key rules (6.2)
+    kafka/                       Typed EventProducer / EventConsumer over kafkajs, at-least-once (6.2)
     shared-types/                DTOs shared between frontend and gateway
   infrastructure/
     docker/  nginx/  kafka/  redis/  postgres/  monitoring/
@@ -160,6 +161,14 @@ per publishing aggregate keyed by the id the consumer orders by, ADR-034), and
 [docs/learning-notes/kafka-hands-on.md](docs/learning-notes/kafka-hands-on.md) is a lab you run at the CLI: keys and
 partitions, a two-member consumer group, lag with a dead consumer, replay by resetting offsets, compaction, and what
 auto-create-off does to a typo. Kafka UI at http://localhost:8080 shows the same things with pictures.
+6.2 adds the code: [packages/event-contracts](packages/event-contracts) defines every event once (envelope
+`id, type, occurredAt, key, version, source, correlationId?, data`, a zod schema per event, the topic it
+travels on, and the key DERIVED from the data so ADR-034 cannot be broken by a producer), and
+[packages/kafka](packages/kafka) wraps kafkajs in an `EventProducer` (idempotent, acks=all, validates before
+sending, no auto-create) and an `EventConsumer` (one group, typed handler, at-least-once, undecodable messages
+reported and skipped). Its tests run against the real broker on throwaway topics; ADR-035 has the choices.
+Try: `pnpm --filter @foodflow/kafka example` publishes three events for one order to `foodflow.orders` and reads
+them back; then look at the records and the `example-reader` group in Kafka UI.
 Schema changes (Phase 4.6) are forward-only Prisma migrations committed next to the code, applied by a job
 (`docker compose run --rm migrate`, image in [infrastructure/migrate/](infrastructure/migrate/)) before the
 new version starts, and checked for drift with `pnpm db:check`; see ADR-027 for the expand/contract rules.

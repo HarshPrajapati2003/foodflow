@@ -520,6 +520,53 @@ machine's "impossible transition is a 409" rule is what makes that safe (5.4). C
 and ignore what they do not handle. Partition count is a one-way door for key placement (adding partitions
 re-maps keys), so 3 is a demo number chosen knowingly; production picks for peak throughput per consumer.
 
+## ADR-035: Event contracts are one shared package (envelope + a zod schema per event, keys derived, never chosen); kafkajs behind our own producer and consumer; at-least-once
+
+**Status.** Accepted (Phase 6.2).
+**Context.** 6.3 replaces the saga's HTTP calls with events. A producer and its consumers are different
+services with different deploy days, so "what is in the message" has to be agreed somewhere both sides are
+compiled against, not in a doc. ADR-034 decided topics and keys; nothing yet made a producer obey it. A
+Kafka client had to be chosen for Node, and a delivery guarantee had to be chosen before the first handler
+is written, because every handler is shaped by it.
+**Decision.**
+1. `@foodflow/event-contracts` holds the contracts and depends on zod only. Every event is one
+   `defineEvent({ type, topic, version, schema, key })`: the topic it travels on, the schema of `data`, and a
+   function that DERIVES the key from the data. `createEvent()` builds the envelope
+   (`id, type, occurredAt, key, version, source, correlationId?, data`), validates and fills the key;
+   `parseEvent()` validates an incoming message and rejects a key that does not match the data
+   (`KEY_MISMATCH`). A producer cannot key `payment.succeeded` by paymentId even by mistake.
+   Type names are `<aggregate>.<fact_in_past_tense>` (`order.created`, `payment.refunded`); the
+   architecture doc's `menu.item.updated` style becomes `menu.item_updated` when those events arrive.
+   Versioning: a change that only adds optional fields bumps `version`; consumers parse with the schema they
+   were built with and strip what they do not know (tolerant reader). Removing, renaming or re-typing a field
+   is a new event type, never a version bump.
+2. `@foodflow/kafka` wraps kafkajs 2.2.4 and is the only package that imports it. `EventProducer`:
+   idempotent, `acks=all`, one in-flight request, bounded retries (about a minute worst case, so a caller
+   gets a failure it can act on), no auto-create, the Java-compatible murmur2 partitioner named explicitly,
+   and `parseEvent` on the way out so a hand-built object never reaches the wire. `EventConsumer`: a
+   consumer group over named topics, decodes and validates each record, hands a typed `FoodFlowEvent` to one
+   handler, commits after the handler returns (end of batch, and on a clean stop). A message that cannot be
+   decoded or matches no contract is reported through a hook and skipped (default: error log); a handler that
+   throws is retried with backoff and then the consumer restarts at the same offset.
+3. JSON on the wire, with the routing fields copied into record headers (`event-type`, `event-id`,
+   `event-version`, `event-source`, `content-type`).
+**Alternatives considered.** A schema registry with Avro or Protobuf (smaller records, central compatibility
+checks; one more service to run and a binary format nobody can read in Kafka UI or at the CLI; worth
+revisiting in Phase 12 with the compatibility rules above already in place). `@confluentinc/kafka-javascript`
+(librdkafka, actively maintained, supports the new consumer protocol; a native binary that must build or
+download per platform, which fights pnpm's build allow-list and Windows; the wrapper keeps that swap to
+one package). Contracts as documentation (AsyncAPI): not compile-checked, drifts. At-most-once (commit before
+handling: a crash loses the event) and "exactly once" via Kafka transactions (covers Kafka-to-Kafka only;
+a database write plus a Kafka write is never one transaction, which is why the outbox and idempotent
+consumers exist). Unlimited producer retries, as kafkajs recommends for its idempotent mode (a publish to a
+dead broker would never settle; dedup across a higher-level retry comes from reusing the event id instead).
+**Consequences.** Every handler must be idempotent: the state machine's "already there, no-op" covers most
+of order-service, 6.6 adds an inbox for the rest. One poison message halts its partition until 6.7's retry
+topic and DLQ. Publishing after a database commit leaves a crash window in which the fact is stored but never
+published; 6.5's outbox closes it. Adding an event is one definition, one registry line and a package build
+before dependents see it. Consumers get `switch (event.type)` narrowing for free. The package's tests need
+the broker, like the services' tests need Postgres.
+
 ## ADR-011: Transactional Outbox + idempotent consumers for at-least-once delivery
 
 **Context.** The dual-write problem: writing to PostgreSQL and publishing to Kafka cannot be made atomic directly.

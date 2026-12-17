@@ -1282,4 +1282,85 @@ The broker has auto-create off, so a producer with a typo fails instead of inven
 created by a committed script through a tools service, like migrations: reviewable, idempotent, run before
 a release. Partition count and retention are decisions, and decisions live in the repository.
 
+## Phase 6.2: Event contracts, a producer and a consumer
+
+### A contract is code both sides compile against
+An HTTP API has a route, a validator and a client; the compiler and the tests tell you when they disagree.
+An event has none of that by default: the producer writes JSON, the consumer hopes. `@foodflow/event-contracts`
+is the shared place where each event is defined once (type, topic, schema, key rule) and both sides import
+it. A producer that sends the wrong shape fails in `createEvent` before the bytes leave; a consumer that
+receives a shape it does not know fails in `parseEvent` with a code that says which rule broke. The package
+depends on zod only, so a tool or a test can use it without a broker.
+
+### The envelope: what a consumer needs before it reads `data`
+Routing and bookkeeping must not require understanding the payload. `type` says which handler; `id` says
+"seen before?" (the dedup key for 6.6 and the reason a resend keeps the same id); `key` says which
+aggregate and therefore which partition; `occurredAt` is the producer's clock; `version` says which shape
+`data` follows; `source` and `correlationId` make a log line in a consumer traceable back to the request
+that started the chain. The same fields are copied into Kafka headers so a tool can route or count without
+parsing the body.
+
+### Versioning: additive only, tolerant reader, breaking means a new type
+Producers and consumers deploy on different days, in either order. The only change that survives both
+orders is an additive one: a new optional field. The consumer parses with the schema it was built with and
+strips what it does not know (zod's default), and accepts a higher `version` as long as its own fields are
+there. A removed or renamed field would break a consumer that has not deployed yet, so that is a new event
+type (`order.created_v2` or a better name) that the old one keeps flowing beside until no consumer reads it.
+The test "is forward compatible" in the package is the rule, executable.
+
+### The key is derived, not chosen
+ADR-034's rule ("payments keyed by orderId") is only worth something if it cannot be broken. Each definition
+carries `key: (data) => data.orderId`; `createEvent` applies it, `parseEvent` checks it and rejects a
+mismatch. The producer has no parameter to get wrong. Many production incidents are "someone keyed by the
+wrong id and ordering silently broke"; a type system that has no slot for the wrong id prevents the class.
+
+### Same key, same partition, in any language
+Kafka does not choose the partition; the PRODUCER does, by hashing the key bytes with murmur2 and taking the
+remainder. Any client that uses the same hash places the same key on the same partition, which is why the
+6.1 lab's console producer (Java) put `order-A` on partition 2 and the package's test proves kafkajs's
+DefaultPartitioner does too. The partitioner is named explicitly in the producer: kafkajs changed its
+default once (v2) and a silent change would re-map every key.
+
+### What the producer promises
+`acks=all`: publish resolves after every in-sync replica has the record (one replica in dev, three in
+production). Idempotent producer: the broker assigns the producer a sequence per partition and drops a
+record it already has, so a retry after a lost ack does not duplicate. One in-flight request: with
+retries, two in flight could land out of order. Bounded retries: kafkajs warns that this "may invalidate
+EoS guarantees" because its idempotent mode assumes unlimited retries; we take the warning, because an
+unbounded publish to a dead broker never settles and the caller could not act. Dedup across a retry above
+this layer comes from reusing the event id. No auto-create: a typo'd topic is a failed publish, not a new
+topic. What it does not promise: that an event is published at all if the process dies between the
+database commit and the publish. That is the outbox's job (6.5).
+
+### What the consumer promises: at least once
+The offset is committed after the handler returns (kafkajs commits at the end of each fetched batch and on
+a clean stop). A crash in between means the same event is delivered again after restart: nothing is lost,
+some things are seen twice. The test "a restarted group resumes after the last committed offset" shows the
+clean case; the comment in it names the dirty one. The alternative, commit before handling, is at most once:
+a crash loses the event. Nobody who handles money picks that. "Exactly once" is a property of the whole
+system (Kafka transactions cover Kafka-to-Kafka only), and it is achieved by idempotent handlers, not by the
+transport.
+
+### A handler that throws blocks its partition
+When the handler throws, the offset is not advanced: kafkajs retries with backoff, then crashes and restarts
+the consumer at the same offset. Correct (nothing skipped) and dangerous (every order that hashed to that
+partition waits behind the poison message). The test "a handler that throws gets the same event again" shows
+both halves: the failing event comes back, and the next event waits. 6.7's retry topic and DLQ turn "halt"
+into "park and continue". A message that is not even an event (bad JSON, unknown type, bad data) is
+different: retrying it can never succeed, so the consumer reports it through a hook and skips it. The default
+hook logs at error; 6.7's replaces it with "write to the dead-letter topic".
+
+### Why the client is wrapped
+Nothing outside `@foodflow/kafka` imports kafkajs. Services see `EventProducer.publish(event)` and
+`EventConsumer.start(handler)` with FoodFlow's types. If kafkajs (no release since 2023) has to be replaced
+by the Confluent client, one package changes and its tests say whether the behaviour held. The same reason
+the PSP sits behind an interface (5.4).
+
+### Testing against the real broker
+The package's tests create a throwaway topic per block, publish into it through a `topicFor` override, and
+delete it after. The real `foodflow.*` topics are never written by tests. Two things cost seconds and are
+worth knowing: a brand-new consumer group waits for the broker's initial rebalance delay (3 s by default)
+before it is assigned partitions, and a group that is told `fromBeginning: false` sees only what is
+published after that assignment, so the test sleeps past the delay before publishing.
+
 *(entries continue as we build)*
