@@ -268,6 +268,23 @@ services:
       postgres:
         condition: service_healthy
     networks: [foodflow]
+  # ---------------------------------------------------------------- Kafka topics (job)
+  # Topics are code (infrastructure/kafka/topics.sh), created explicitly here
+  # because the broker has auto-create OFF. "docker compose run --rm kafka-topics"
+  # before a release, like migrate; idempotent (--if-not-exists).
+  kafka-topics:
+    image: apache/kafka:3.9.1
+    container_name: foodflow-kafka-topics
+    profiles: ["tools"]
+    entrypoint: ["/bin/sh", "/topics.sh"]
+    environment:
+      KAFKA_BOOTSTRAP: kafka:9092
+    volumes:
+      - ./infrastructure/kafka/topics.sh:/topics.sh:ro
+    depends_on:
+      kafka:
+        condition: service_healthy
+    networks: [foodflow]
   # ---------------------------------------------------------------- Cart Service
   # Per-user carts. No PostgreSQL: Redis is the PRIMARY store (AOF everysec in
   # redis.conf), one hash per user with a sliding 7-day TTL. Item facts come

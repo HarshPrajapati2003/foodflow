@@ -494,6 +494,32 @@ the order side heals it. A refund that 404s at payment-service (our data is wron
 warns every sweep: a dead-letter for compensations is Phase 6/7 work. Refund policy (does a customer who
 cancels an ACCEPTED order get everything back?) is a Phase 7+ rule; today it is full.
 
+## ADR-034: One topic per publishing aggregate, keyed by the aggregate the consumer orders by; topics are code
+
+**Status.** Accepted (Phase 6.1).
+**Context.** Kafka orders messages within a partition only, and a key always lands on the same partition.
+The architecture docs name events (`order.created`, `payment.succeeded`) and say "partition by orderId",
+but do not say how events map to topics. A topic per event type would spread one order's story over several
+topics, where no ordering exists between them.
+**Decision.** Six topics, one per publishing aggregate: `foodflow.orders`, `foodflow.payments`,
+`foodflow.deliveries` (all keyed by `orderId`), `foodflow.restaurants`, `foodflow.menu` (keyed by
+`restaurantId`), `foodflow.users` (keyed by `userId`). The event type travels in the message (envelope
+`type` field plus a `type` header, 6.2). `foodflow.payments` is keyed by ORDER id even though its aggregate
+is the payment, because the consumer that cares about order (order-service) reasons per order. Three
+partitions each on the single dev broker, 7-day retention, `cleanup.policy=delete`. Topics are created by
+`infrastructure/kafka/topics.sh` through the `kafka-topics` tools service (`pnpm kafka:topics`), idempotent,
+with broker auto-create off. Retry and dead-letter topics are per consumer group and come with 6.7.
+**Alternatives.** One topic per event type (ordering lost across an aggregate's events; consumers subscribe
+to many topics). One topic for everything (every consumer reads every byte; partition count becomes a
+global fight). Keying payments by paymentId (one order with a retried payment would have two keys, and its
+succeeded/refunded could cross). Auto-create on (a typo becomes a topic nobody reads; a producer never
+notices).
+**Consequences.** Ordering holds within one order's events on one topic, not across topics: payment.succeeded
+on `foodflow.payments` and order.cancelled on `foodflow.orders` can be seen in either order, and the state
+machine's "impossible transition is a 409" rule is what makes that safe (5.4). Consumers filter by `type`
+and ignore what they do not handle. Partition count is a one-way door for key placement (adding partitions
+re-maps keys), so 3 is a demo number chosen knowingly; production picks for peak throughput per consumer.
+
 ## ADR-011: Transactional Outbox + idempotent consumers for at-least-once delivery
 
 **Context.** The dual-write problem: writing to PostgreSQL and publishing to Kafka cannot be made atomic directly.

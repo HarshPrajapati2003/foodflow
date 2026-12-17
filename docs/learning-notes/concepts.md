@@ -1221,4 +1221,65 @@ two writes, are picked up as well. A compensation that can never succeed (paymen
 data is wrong) stays REFUND_PENDING and warns on every sweep; that is the dead-letter problem, and it gets
 a real answer with Kafka.
 
+## Phase 6.1: Kafka concepts, hands-on
+
+### A log, not a queue
+A queue hands a message to one consumer and forgets it. A Kafka topic is an append-only LOG: a message is
+written once at a position (its offset) and stays there until retention deletes it, whoever has read it.
+Consumers do not take messages out; they move a bookmark along. That one difference is why three services
+can read the same `payment.succeeded` (fan-out), why a crashed consumer resumes where it was, and why a
+bug can be fixed and the last week REPLAYED. Everything else in Phase 6 is built on "it is still there".
+
+### Partition: the unit of ordering and of parallelism
+A topic is split into partitions. Within one partition, messages are strictly ordered and read by at most
+one consumer of a group at a time. Across partitions there is no order at all. So partitions are both the
+ordering guarantee and the parallelism limit: a topic with 3 partitions can be read by at most 3 consumers of
+one group in parallel, and the fourth sits idle. Adding partitions later is allowed, but it re-maps keys, so
+the number is chosen with the key in mind.
+
+### The key decides the partition, so the key is a design decision
+A message with a key always goes to the same partition (hash of the key modulo partitions). Key every
+order event by `orderId` and all of one order's events line up on one partition, in the order they were
+produced, and arrive at one consumer. That is the entire ordering story of this system; nothing else orders
+anything. A message without a key is spread round-robin: fine for logs, wrong for an order's history. A
+badly chosen key (all orders of one big restaurant on one partition) is a hot partition.
+
+### Consumer group: one cursor per partition
+A consumer group is a named set of readers that share a topic: Kafka assigns each partition to exactly one
+member and keeps one committed offset per (group, partition). Two services that must each see every event
+use two groups (`payment-service`, `notification-service`); two instances of one service that must share
+the work join one group. Add a member and partitions move (a rebalance, during which nobody reads); remove
+one and its partitions go to the others. The group's offsets live in Kafka itself (`__consumer_offsets`).
+
+### Offsets are the bookmark, and committing is a choice
+The consumer reads from its committed offset; after handling, it commits a new one. Commit AFTER handling
+and a crash in between redelivers the message: at-least-once, and the handler must cope (idempotent by
+state, which Phase 5 already built). Commit BEFORE handling and a crash loses the message: at-most-once,
+never for money. Exactly-once between Kafka and a database does not exist as a setting; it is at-least-once
+plus idempotent handlers, which is ADR-011.
+
+### Lag is the health metric
+Lag = end offset of the partition minus the group's committed offset: how far behind a consumer is, in
+messages. A dead consumer shows as lag growing while nothing errors; a slow one as lag that never reaches
+zero. It is the first number to graph in Phase 10, because every "the restaurant never saw the order" is lag
+somewhere.
+
+### Retention and compaction are two different promises
+`cleanup.policy=delete` keeps every message for a time or a size (7 days here): a history, replayable.
+`cleanup.policy=compact` keeps the LATEST message per key forever and drops older ones: a table, not a
+history, where a key's last value is its current state (a changelog of restaurants, for example). Compaction
+is lazy, so right after writing you still see the old versions; it is a guarantee about what survives, not
+about when.
+
+### Replay is the superpower and the danger
+Because the log is still there, a consumer group can be reset to an earlier offset and re-read a day. New
+service that needs history: point its group at the beginning. Bug in a handler: fix, reset, replay. The
+danger is the same fact: replay delivers every message again, so every handler must treat "seen before"
+as normal, not as an error. Idempotency is not a nicety in an event system; it is what makes replay a tool.
+
+### Topics are code
+The broker has auto-create off, so a producer with a typo fails instead of inventing a topic. Topics are
+created by a committed script through a tools service, like migrations: reviewable, idempotent, run before
+a release. Partition count and retention are decisions, and decisions live in the repository.
+
 *(entries continue as we build)*

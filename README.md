@@ -153,6 +153,13 @@ history). Reject, cancel and the acceptance sweep try it inline and never fail b
 and read it back (REFUNDED in the same response); pay with `pm_card_ok_refund_flaky` and reject (the PSP ignores the
 first refund attempt, payment-service answers 503, the keyed retry inside the same request gets the second: see both
 logs); `docker compose stop payment-service`, reject (REFUND_PENDING), `start`, watch the sweep finish it.
+
+Phase 6 turns those calls into events. 6.1 is the hands-on: FoodFlow's topics are code
+([infrastructure/kafka/topics.sh](infrastructure/kafka/topics.sh), run with `pnpm kafka:topics`, idempotent, one topic
+per publishing aggregate keyed by the id the consumer orders by, ADR-034), and
+[docs/learning-notes/kafka-hands-on.md](docs/learning-notes/kafka-hands-on.md) is a lab you run at the CLI: keys and
+partitions, a two-member consumer group, lag with a dead consumer, replay by resetting offsets, compaction, and what
+auto-create-off does to a typo. Kafka UI at http://localhost:8080 shows the same things with pictures.
 Schema changes (Phase 4.6) are forward-only Prisma migrations committed next to the code, applied by a job
 (`docker compose run --rm migrate`, image in [infrastructure/migrate/](infrastructure/migrate/)) before the
 new version starts, and checked for drift with `pnpm db:check`; see ADR-027 for the expand/contract rules.

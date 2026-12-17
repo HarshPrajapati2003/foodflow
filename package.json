@@ -21,6 +21,7 @@
     "db:migrate:deploy": "pnpm -r --workspace-concurrency=1 run db:migrate:deploy",
     "db:migrate:test": "pnpm -r --workspace-concurrency=1 run db:migrate:test",
     "db:migrate:status": "pnpm -r --workspace-concurrency=1 run db:migrate:status",
+    "kafka:topics": "docker compose run --rm kafka-topics",
     "db:check": "pnpm -r --workspace-concurrency=1 run db:check",
     "seed:demo": "node scripts/seed-demo.mjs"
   },
