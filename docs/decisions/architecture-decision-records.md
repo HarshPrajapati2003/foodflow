@@ -620,6 +620,45 @@ producer's deadline (10 s) before answering; 6.5 moves publishing off the reques
 Tests drive handlers with events and assert what was published; no test needs a broker. Operators have two
 poor-man's outboxes to retire in 6.5.
 
+## ADR-037: Partition by the aggregate id, every topic with the same partition count; the count is a contract; consumers scale by partition, not by instance
+
+**Context.** 6.3 made the saga depend on ordering: order-service must see `payment.succeeded` before
+`payment.refunded` for one order, payment-service must see `order.created` before `order.cancelled`.
+Kafka orders records only inside one partition, so that dependency is really a dependency on the key, on
+the partitioner and on the partition count of every topic involved, none of which was written down as such.
+We also had exactly one instance of each consumer and no way to run two.
+**Decision.** (1) The key of every event is the id of the aggregate the consumer orders by (ADR-034), derived
+from the data by the contract, never chosen by the publisher. For orders AND payments that is `orderId`.
+(2) Every FoodFlow topic has the same partition count, `TOPIC_PARTITIONS` in event-contracts, which
+`topics.sh` must match. Equal counts plus the same (Java-compatible murmur2) partitioner make the topics
+co-partitioned: one order's records sit in the same partition index on `foodflow.orders` and
+`foodflow.payments`, so one member of a group that reads both sees the whole story of that order in one lane.
+`partitionCounts()` lets a consumer assert that at startup. (3) Changing the count is a migration with a
+documented procedure (drain, stop consumers, re-create, replay), never an env tweak: murmur2 mod N moves
+most keys, and during the move one order lives in two lanes. (4) A consumer instance may process its
+assigned partitions side by side (`concurrency` = `TOPIC_PARTITIONS`): ordering is per partition, so this is
+free parallelism; two orders no longer wait for each other's PSP call. (5) Scaling out is adding members to
+the group (`docker compose up -d --scale payment-service=2`); the group hands each partition to exactly
+one member, and takes it back when the member dies. The consumer logs every join with its assignment and
+exposes it, because membership is the first thing to look at when "the consumer is up but idle". A fixed
+`container_name` on the two consumers was dropped so compose can scale them. (6) A record whose Kafka key
+is not the event key is handed to the handler (dropping a true fact is worse than reading it late) with a
+warning naming the partition it should have been on; `ctx.recordKey` tells the handler the truth.
+**Alternatives.** Keying payments by paymentId (one payment per order today, but refund-after-succeed would
+cross partitions the day that changes, and co-partitioning with orders would be lost). More partitions "for
+later" (each partition costs memory and file handles on the broker and a lane in every consumer; 3 is
+plenty for this load, and growing later is the migration above either way). A single partition for perfect
+global order (one consumer, forever; ordering across orders is never needed). Sticky/cooperative rebalancing
+(kafkajs only has the eager protocol: every rebalance pauses every member for a moment; acceptable here,
+noted for the Java-client comparison in Phase 8).
+**Consequences.** Max parallelism per group is 3 until the migration in (3); a 4th instance idles and the drill
+shows it would. Every rebalance pauses consumption for up to the session timeout (15 s) when a member dies
+without a goodbye, and for well under a second when it leaves cleanly; an order placed meanwhile whose
+`order.created` sits in the orphaned partition is `ORDER_NOT_READY` until the survivor takes it, then paid:
+delayed, never lost (drill: 3 orders during a kill, all PAID; the wait is measured). Sweeps run on every instance: harmless because they are
+idempotent, wasteful at scale, and on the list for the outbox (6.5). Tests can say which partition a key
+lands on without a broker (`partitionFor`).
+
 ## ADR-011: Transactional Outbox + idempotent consumers for at-least-once delivery
 
 **Context.** The dual-write problem: writing to PostgreSQL and publishing to Kafka cannot be made atomic directly.

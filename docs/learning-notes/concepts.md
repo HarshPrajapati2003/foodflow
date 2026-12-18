@@ -1426,4 +1426,67 @@ Both services' tests feed events straight to the consumer's handler (`applyOrder
 once, in @foodflow/kafka. The services' tests assert the facts, not the transport: "reject publishes
 order.rejected with the payment id", "a redelivered outcome publishes nothing more".
 
+## Phase 6.4: Partitioning by orderId
+
+### The partition is the unit of ordering and the unit of parallelism
+Kafka promises order inside one partition and nothing across partitions. Everything else in this milestone
+follows from that one sentence. A consumer group hands each partition to exactly one member, so the most
+members that can do work is the number of partitions; the fourth instance of a 3-partition topic sits idle.
+"How many partitions" is therefore both "how many orders can be processed side by side" and "how finely do
+I promise order"; the two cannot be tuned separately.
+
+### Why orderId, and why the same key on both topics
+The saga reasons per order: "paid, then refunded", "created, then cancelled". So the key is the orderId on
+every event about an order, including payment events (a paymentId key would put a refund of order X in a
+different lane from its charge). Because every FoodFlow topic has the same partition count and both services
+use the same Java-compatible murmur2 partitioner, order X lands on the same partition index on
+`foodflow.orders` and `foodflow.payments`. That is co-partitioning, and the drill proves it for every order:
+one index on both topics, predicted offline by `partitionFor(orderId)`. It matters the moment one consumer
+reads two topics by the same key (a delivery-service listening to orders and payments, a stream join later).
+
+### The partition count is a contract, not a knob
+`murmur2(key) mod N`: change N and most keys move. During the change, order X's old records sit in lane 2
+and its new ones in lane 0, two members read them, and "paid before refunded" is no longer guaranteed. So
+`TOPIC_PARTITIONS` lives in event-contracts next to the topic names, `topics.sh` must match it, and growing
+it is a migration (drain the groups, re-create, replay), never a quick env edit. Pick the count for the
+load you can foresee; 3 is already more than this project's throughput needs.
+
+### Consumer groups: who owns what, and the rebalance
+Start a second payment-service and the broker's group coordinator notices a new member, pauses the group,
+and hands out partitions again (one member gets 2, the other 1). Kill one and the coordinator waits up to
+the session timeout (15 s) for a heartbeat that never comes, then gives its partitions to the survivor,
+which resumes from the last committed offset. Nothing is lost, some things are late: an order placed during
+the pause whose `order.created` hashed to the dead member's partition answers `409 ORDER_NOT_READY` to a
+payment attempt until the survivor owns that partition (the drill measures the wait), then it is paid. Every rebalance pauses every member briefly (kafkajs's eager
+protocol); the Java client's cooperative protocol only pauses the partitions that move. The consumer now
+logs "joined consumer group" with its assignment and exposes it, because "the consumer is up but nothing
+happens" is almost always "it owns no partition" or "it is stuck in a rebalance".
+
+### Idle instances and hot keys
+Partitions are assigned, not load-balanced. A uuid key spreads evenly over time (the drill prints the end
+offsets per partition), but a key like restaurantId would make one busy restaurant one hot partition that
+no number of instances can split. That is the trade-off of keys: you get order on exactly the thing you key
+by, and you pay with skew on exactly that thing.
+
+### Parallelism inside one instance
+A single consumer can also run its partitions side by side: `concurrency: TOPIC_PARTITIONS` lets payment-
+service refund order X while it is still charging order Y, because they are in different lanes. Inside one
+lane events still run one at a time. The kafka test times it: three 500 ms handlers on three partitions
+finish in under 1.2 s with concurrency 3 and take 1.5 s with concurrency 1.
+
+### A wrong key is a silent bug, so the consumer says so
+The contract derives the key, so our producer cannot get it wrong. A foreign or buggy producer can, and the
+record then sits on the wrong partition, out of order with the rest of its order, without any error. The
+consumer compares the Kafka record key with the event's key and warns with the partition the event should
+have been on; the handler still gets the event (dropping a true fact is worse than reading it late) and can
+see `ctx.recordKey`. The drill sends one such record with the console producer and reads the warning.
+
+### What we changed, and the drill
+`TOPIC_PARTITIONS` and `partitionFor` (predict a partition without a broker), `partitionCounts` (assert
+co-partitioning), consumer `concurrency` + assignment logging + record-key check, no `container_name` on
+the two consumers so `docker compose up -d --scale payment-service=2 --no-recreate payment-service`
+works. The drill: 6 orders on both topics (same index, predicted), 2 instances splitting 2+1, 15 orders
+through both, `docker kill` one instance with 3 orders in flight (all PAID after the rebalance), a wrong-key
+record (warned, no stall), scale back to 1.
+
 *(entries continue as we build)*

@@ -183,6 +183,16 @@ sweep; then `docker compose stop kafka`, place an order (201 after the 10 s publ
 try to pay (ORDER_NOT_READY), `restart order-service` while the broker is still down, then `start kafka`: the order
 can never be paid, because the fact died with the process. (Bring the broker back WITHOUT the restart and the
 pending publish lands late instead.) That lost `order.created` is the gap the outbox closes in 6.5. ADR-036 has the choices.
+6.4 is about the lanes: every event about one order is keyed by its orderId, every topic has the same partition
+count (`TOPIC_PARTITIONS` in event-contracts, matched by topics.sh), so one order sits on the same partition index of
+`foodflow.orders` and `foodflow.payments` and one consumer sees its whole story in order; `partitionFor(orderId)`
+predicts the index without a broker. A consumer group gives each partition to exactly one instance, so scaling is
+`docker compose up -d --scale payment-service=2 --no-recreate payment-service` (the two consumers have no fixed
+`container_name` any more); the consumer logs "joined consumer group" with its assignment, processes its partitions
+side by side (`concurrency`), and warns when a record's Kafka key is not the event's key. Try: scale to 2, run
+`docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server kafka:9092 --describe --group payment-service.orders`
+(2 members, partitions 2+1), `docker kill foodflow-payment-service-2` while placing orders, describe again after ~15 s
+(the survivor owns 0,1,2, the orders are PAID late, not lost), then scale back to 1. ADR-037 has the choices.
 Schema changes (Phase 4.6) are forward-only Prisma migrations committed next to the code, applied by a job
 (`docker compose run --rm migrate`, image in [infrastructure/migrate/](infrastructure/migrate/)) before the
 new version starts, and checked for drift with `pnpm db:check`; see ADR-027 for the expand/contract rules.

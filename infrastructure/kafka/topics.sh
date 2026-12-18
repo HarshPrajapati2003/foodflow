@@ -25,7 +25,7 @@
 # are 6.7's and are created there.
 set -eu
 BOOTSTRAP="${KAFKA_BOOTSTRAP:-kafka:9092}"
-PARTITIONS="${KAFKA_TOPIC_PARTITIONS:-3}"
+PARTITIONS="${KAFKA_TOPIC_PARTITIONS:-3}"   # must equal TOPIC_PARTITIONS in event-contracts (co-partitioning, ADR-037)
 RETENTION_MS="${KAFKA_TOPIC_RETENTION_MS:-604800000}"   # 7 days: enough to replay a bad week
 BIN=/opt/kafka/bin
 

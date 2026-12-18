@@ -172,7 +172,9 @@ services:
       context: .
       dockerfile: services/order-service/Dockerfile
     image: foodflow/order-service:dev
-    container_name: foodflow-order-service
+    # No container_name: a fixed name forbids "--scale". With N replicas the
+    # containers are foodflow-order-service-1..N, the service DNS name returns
+    # all of them, and the Kafka group splits the partitions among them (6.4).
     environment:
       NODE_ENV: production
       SERVICE_NAME: order-service
@@ -228,7 +230,8 @@ services:
       context: .
       dockerfile: services/payment-service/Dockerfile
     image: foodflow/payment-service:dev
-    container_name: foodflow-payment-service
+    # No container_name, so "docker compose up -d --scale payment-service=2
+    # --no-recreate payment-service" works (6.4): foodflow-payment-service-1..N.
     environment:
       NODE_ENV: production
       SERVICE_NAME: payment-service

@@ -29,6 +29,23 @@ export async function createTopics(kafka: Kafka, specs: TopicSpec[]): Promise<vo
   }
 }
 
+/**
+ * How many partitions each topic has, straight from the broker. A consumer
+ * that joins two topics by one key (order-service reads payments, payment-
+ * service reads orders; later delivery too) can assert they are co-partitioned
+ * at startup instead of discovering a silent ordering bug in production.
+ */
+export async function partitionCounts(kafka: Kafka, topics: readonly string[]): Promise<Record<string, number>> {
+  const admin = kafka.admin();
+  await admin.connect();
+  try {
+    const meta = await admin.fetchTopicMetadata({ topics: [...topics] });
+    return Object.fromEntries(meta.topics.map((t) => [t.name, t.partitions.length]));
+  } finally {
+    await admin.disconnect();
+  }
+}
+
 export async function deleteTopics(kafka: Kafka, topics: string[]): Promise<void> {
   const admin = kafka.admin();
   await admin.connect();

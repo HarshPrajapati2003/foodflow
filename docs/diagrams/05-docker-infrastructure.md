@@ -66,7 +66,8 @@ flowchart LR
     PS --> PG
     PS -.->|foodflow.payments| KAFKA
     KAFKA -.->|foodflow.orders| PS
-    TOPICS["kafka-topics job<br/>topics.sh, --if-not-exists"] -.->|runs once before OS and PS start| KAFKA
+    TOPICS["kafka-topics job<br/>topics.sh, --if-not-exists<br/>3 partitions per topic = TOPIC_PARTITIONS (6.4)"] -.->|runs once before OS and PS start| KAFKA
+    PS2["payment-service (replica)<br/>docker compose up -d --scale payment-service=2"] -.->|same group: partitions split 2+1| KAFKA
     MIG["migrate job (profile tools)<br/>prisma migrate deploy ×6"] -.->|on demand, before a release| PG
     GW -.->|GET jwks, cached| AUTH
     AUTH --> PG[(postgres:17<br/>auth_db · user_db · restaurant_db · menu_db · order_db · payment_db)]

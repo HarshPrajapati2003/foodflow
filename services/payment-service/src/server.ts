@@ -1,5 +1,5 @@
 import type { Server } from "node:http";
-import { TOPICS } from "@foodflow/event-contracts";
+import { TOPIC_PARTITIONS, TOPICS } from "@foodflow/event-contracts";
 import { createKafka, EventConsumer, EventProducer } from "@foodflow/kafka";
 import { createLogger } from "@foodflow/logger";
 import { buildService, createApp } from "./app.js";
@@ -55,7 +55,7 @@ async function main(): Promise<void> {
   // partition of foodflow.orders. Started after listen so a slow group join
   // never delays /health/live; the handler is idempotent by state, so the
   // at-least-once delivery underneath it is safe.
-  const consumer = new EventConsumer(kafka, { groupId: `${env.SERVICE_NAME}.orders`, topics: [TOPICS.orders], logger });
+  const consumer = new EventConsumer(kafka, { groupId: `${env.SERVICE_NAME}.orders`, topics: [TOPICS.orders], logger, concurrency: TOPIC_PARTITIONS });
   await consumer.start(orderEventHandler({ charges: new OrderChargeRepository(db), service, logger }));
 
   const housekeeping = new IdempotencyRepository(db, { ttlMs: 0, leaseMs: 0 });

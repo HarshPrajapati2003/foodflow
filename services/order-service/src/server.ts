@@ -1,6 +1,6 @@
 import type { Server } from "node:http";
 import { InternalClient } from "@foodflow/common";
-import { TOPICS } from "@foodflow/event-contracts";
+import { TOPIC_PARTITIONS, TOPICS } from "@foodflow/event-contracts";
 import { createKafka, EventConsumer, EventProducer } from "@foodflow/kafka";
 import { createLogger, type Logger } from "@foodflow/logger";
 import { createApp } from "./app.js";
@@ -77,7 +77,7 @@ async function main(): Promise<void> {
   // partition of foodflow.payments. Started after listen so a slow group join
   // never delays /health/live; every handler is idempotent by state, so the
   // at-least-once delivery underneath it is safe.
-  const consumer = new EventConsumer(kafka, { groupId: `${env.SERVICE_NAME}.payments`, topics: [TOPICS.payments], logger });
+  const consumer = new EventConsumer(kafka, { groupId: `${env.SERVICE_NAME}.payments`, topics: [TOPICS.payments], logger, concurrency: TOPIC_PARTITIONS });
   await consumer.start(paymentEventHandler({ service, logger }));
 
   // Expired idempotency keys are ignored on read; this just keeps the table small.

@@ -3,9 +3,11 @@ import { createEvent, EventContractError, type FoodFlowEvent } from "@foodflow/e
 import { createLogger } from "@foodflow/logger";
 import { Partitioners } from "kafkajs";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createTopics, deleteGroups, deleteTopics } from "./admin.js";
+import { createTopics, deleteGroups, deleteTopics, partitionCounts } from "./admin.js";
 import { createKafka } from "./client.js";
 import { EventConsumer, type ConsumeContext, type UndecodableMessage } from "./consumer.js";
+import { encodeEvent } from "./codec.js";
+import { partitionFor } from "./partition.js";
 import { EventProducer } from "./producer.js";
 
 /**
@@ -242,5 +244,149 @@ describe("failure modes", () => {
     } finally {
       await admin.disconnect();
     }
+  });
+});
+
+describe("partitioning (6.4)", () => {
+  const h = harness("partition");
+  const sibling = `test.partition-sibling.${randomUUID().slice(0, 8)}`;
+  const siblingProducer = new EventProducer(kafka, { logger, topicFor: () => sibling });
+  beforeAll(async () => {
+    await createTopics(kafka, [{ topic: sibling, numPartitions: 3 }]);
+    await siblingProducer.connect();
+  });
+  afterAll(async () => {
+    await siblingProducer.disconnect();
+    await deleteTopics(kafka, [sibling]);
+  });
+
+  /** A key that hashes to the wanted partition, found by trying random uuids. */
+  const keyOn = (partition: number): string => {
+    for (;;) {
+      const k = randomUUID();
+      if (partitionFor(k) === partition) return k;
+    }
+  };
+  const until = async (cond: () => boolean, what: string, ms = 30_000) => {
+    const t0 = Date.now();
+    while (!cond()) {
+      if (Date.now() - t0 > ms) throw new Error(`timed out waiting for ${what}`);
+      await sleep(200);
+    }
+  };
+
+  it("two topics with the same partition count are co-partitioned: one key, one partition index on both, predictable offline", async () => {
+    const counts = await partitionCounts(kafka, [h.topic, sibling]);
+    expect(counts).toEqual({ [h.topic]: 3, [sibling]: 3 });
+    for (const orderId of [randomUUID(), randomUUID(), randomUUID(), randomUUID()]) {
+      const onOrders = await h.producer.publish(accepted(orderId));
+      const onPayments = await siblingProducer.publish(accepted(orderId));
+      expect(onOrders.partition).toBe(onPayments.partition);
+      expect(onOrders.partition).toBe(partitionFor(orderId));
+    }
+    // ...and the Java-compatible hash of the 6.1 lab keys (order-A -> 2, order-B -> 0, order-C -> 0)
+    expect(["order-A", "order-B", "order-C"].map((k) => partitionFor(k))).toEqual([2, 0, 0]);
+  });
+
+  it("random keys spread across partitions; one key never does", () => {
+    const spread = new Set(Array.from({ length: 30 }, () => partitionFor(randomUUID())));
+    expect(spread.size).toBe(3);
+    const one = randomUUID();
+    expect(new Set(Array.from({ length: 30 }, () => partitionFor(one))).size).toBe(1);
+  });
+
+  it("two members split the partitions, each order stays on one member in order; when a member leaves the survivor inherits its partitions and nothing is lost", async () => {
+    const groupId = h.group();
+    const seenBy = new Map<string, Seen[]>();
+    const make = (name: string) => {
+      const c = h.consumer(groupId);
+      const mine: Seen[] = [];
+      seenBy.set(name, mine);
+      return { c, mine };
+    };
+    const a = make("a");
+    const b = make("b");
+    const all = () => [...seenBy.values()].flat();
+    const handlerFor = (mine: Seen[]) => async (event: FoodFlowEvent, ctx: ConsumeContext) => {
+      if (event.source === "kafka-tests-6.4") mine.push({ event, ctx });
+    };
+    await a.c.start(handlerFor(a.mine));
+    await b.c.start(handlerFor(b.mine));
+    await until(() => Object.keys(a.c.assignment).length > 0 && Object.keys(b.c.assignment).length > 0 && (a.c.assignment[h.topic]?.length ?? 0) + (b.c.assignment[h.topic]?.length ?? 0) === 3, "both members assigned");
+    const pa = a.c.assignment[h.topic] ?? [];
+    const pb = b.c.assignment[h.topic] ?? [];
+    expect([...pa, ...pb].sort()).toEqual([0, 1, 2]); // every partition owned exactly once
+    expect(pa.length).toBeGreaterThan(0);
+    expect(pb.length).toBeGreaterThan(0);
+
+    // one order per partition, three events each: the order's lane is one member's
+    const orders = [keyOn(0), keyOn(1), keyOn(2)];
+    const published: FoodFlowEvent[] = [];
+    for (const orderId of orders) {
+      for (let i = 0; i < 3; i++) {
+        const e = createEvent("order.accepted", { data: { orderId, customerId: randomUUID(), restaurantId: randomUUID(), actor: "RESTAURANT_OWNER" }, source: "kafka-tests-6.4" });
+        published.push(e);
+        await h.producer.publish(e);
+      }
+    }
+    await until(() => all().length >= 9, "9 events across both members");
+    for (const orderId of orders) {
+      const owners = [...seenBy.entries()].filter(([, seen]) => seen.some((s) => s.event.key === orderId)).map(([name]) => name);
+      expect(owners).toHaveLength(1);
+      const lane = seenBy.get(owners[0]!)!.filter((s) => s.event.key === orderId);
+      expect(lane.map((s) => s.event.id)).toEqual(published.filter((e) => e.key === orderId).map((e) => e.id));
+      expect(lane.every((s) => s.ctx.partition === partitionFor(orderId))).toBe(true);
+    }
+
+    // member b leaves: its partitions move to a; events published meanwhile and after are all read by a
+    const before = all().length;
+    await b.c.stop();
+    for (const orderId of orders) await h.producer.publish(createEvent("order.accepted", { data: { orderId, customerId: randomUUID(), restaurantId: randomUUID(), actor: "RESTAURANT_OWNER" }, source: "kafka-tests-6.4" }));
+    await until(() => (a.c.assignment[h.topic]?.length ?? 0) === 3, "survivor owns every partition");
+    await until(() => all().length >= before + 3, "the 3 events published during the rebalance");
+    expect(a.mine.filter((s) => s.event.occurredAt > published[8]!.occurredAt).length).toBe(3);
+  });
+
+  it("concurrency = partitions: slow handlers on different partitions overlap; with concurrency 1 they queue", async () => {
+    const slow = async () => sleep(500);
+    const run = async (concurrency: number) => {
+      const c = new EventConsumer(kafka, { groupId: h.group(), topics: [h.topic], logger, fromBeginning: true, concurrency }); // from the beginning: "latest" is resolved after the join, so a publish right after GROUP_JOIN could be missed
+      const stamp = `conc-${concurrency}-${randomUUID().slice(0, 6)}`;
+      let first = Number.POSITIVE_INFINITY;
+      let last = 0;
+      const col = collector(3, async () => {
+        first = Math.min(first, Date.now());
+        await slow();
+        last = Math.max(last, Date.now());
+      }, (e) => e.source === stamp);
+      await c.start(col.handler);
+      await until(() => Object.keys(c.assignment).length > 0, "assigned");
+      for (const p of [0, 1, 2]) await h.producer.publish(createEvent("order.accepted", { data: { orderId: keyOn(p), customerId: randomUUID(), restaurantId: randomUUID(), actor: "RESTAURANT_OWNER" }, source: stamp }));
+      await col.wait();
+      await c.stop();
+      return last - first;
+    };
+    expect(await run(3)).toBeLessThan(1_200); // three 500 ms handlers side by side
+    expect(await run(1)).toBeGreaterThanOrEqual(1_400); // one after another
+  }, 60_000);
+
+  it("a record whose Kafka key is not the event key is still handed over, with recordKey telling the truth", async () => {
+    const orderId = randomUUID();
+    const wrongKey = keyOn((partitionFor(orderId) + 1) % 3);
+    const raw = kafka.producer({ allowAutoTopicCreation: false });
+    await raw.connect();
+    try {
+      await raw.send({ topic: h.topic, messages: [{ ...encodeEvent(accepted(orderId)), key: wrongKey }] });
+    } finally {
+      await raw.disconnect();
+    }
+    const col = collector(1, undefined, (e) => e.key === orderId);
+    await h.consumer(h.group()).start(col.handler);
+    await col.wait();
+    const [seen] = col.seen;
+    expect(seen?.event.key).toBe(orderId);
+    expect(seen?.ctx.recordKey).toBe(wrongKey);
+    expect(seen?.ctx.partition).toBe(partitionFor(wrongKey));
+    expect(seen?.ctx.partition).not.toBe(partitionFor(orderId));
   });
 });

@@ -44,8 +44,10 @@ are written by SYSTEM as the intent, the fact (`order.rejected` / `order.cancell
 published, payment-service refunds on hearing it and publishes `payment.refunded`, and REFUND_PENDING → REFUNDED
 records the outcome (amount and refund reference, or "nothing to refund" when `payment.failed` arrives instead).
 A request still owed is republished by the refund sweep until the outcome arrives. Every state the diagram draws before the
-kitchen (PREPARING onwards) is now reachable. Phase 6 replaces the calls between services with the events
-named on the edges above; the handlers stay the same.
+kitchen (PREPARING onwards) is now reachable. Since 6.4 the ordering these edges rely on is explicit: every
+event about one order is keyed by its orderId, `foodflow.orders` and `foodflow.payments` have the same partition
+count (co-partitioned), so one consumer instance sees one order's whole story in one ordered lane even when the
+service runs as several instances (ADR-037).
 
 Note: `PARTNER_ASSIGNED` and `PREPARING`/`READY_FOR_PICKUP` are really two parallel sub-states (kitchen progress
 and logistics progress). We model a single primary `status` for the customer plus a separate `delivery_status`

@@ -7,7 +7,7 @@ import * as payments from "./events/payments.js";
 import type { EventDefinition } from "./registry.js";
 import type { Topic } from "./topics.js";
 
-export { TOPICS, ALL_TOPICS, type Topic } from "./topics.js";
+export { TOPICS, ALL_TOPICS, TOPIC_PARTITIONS, type Topic } from "./topics.js";
 export { envelopeSchema, EVENT_TYPE_PATTERN, type EventEnvelope, type RawEnvelope } from "./envelope.js";
 export { EventContractError, type EventContractErrorCode } from "./errors.js";
 export { defineEvent, type EventDefinition } from "./registry.js";

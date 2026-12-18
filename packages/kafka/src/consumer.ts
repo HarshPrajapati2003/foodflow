@@ -2,6 +2,7 @@ import { EventContractError, parseEvent, type FoodFlowEvent } from "@foodflow/ev
 import type { Logger } from "@foodflow/logger";
 import type { Consumer, EachMessagePayload, Kafka } from "kafkajs";
 import { decodeHeaders, decodeValue, MessageCodecError } from "./codec.js";
+import { partitionFor } from "./partition.js";
 
 export interface ConsumeContext {
   topic: string;
@@ -10,6 +11,14 @@ export interface ConsumeContext {
   /** Broker timestamp of the record, epoch ms. Not the producer's occurredAt. */
   timestamp: number;
   headers: Record<string, string>;
+  /**
+   * The Kafka record key as the producer sent it. Normally equal to event.key
+   * (the codec copies it), and that equality is what put the record on this
+   * partition. When they differ the producer was not ours or was broken: the
+   * event is still handed over (dropping a true fact is worse than reading it
+   * out of order) and a warning is logged.
+   */
+  recordKey: string | null;
 }
 
 export type EventHandler = (event: FoodFlowEvent, ctx: ConsumeContext) => Promise<void>;
@@ -36,7 +45,20 @@ export interface EventConsumerOptions {
    * 6.7 replaces the default with "write to the dead-letter topic".
    */
   onUndecodable?: (bad: UndecodableMessage) => Promise<void>;
+  /**
+   * How many partitions this instance works on at the same time (kafkajs's
+   * partitionsConsumedConcurrently). Default 1: one event at a time, in
+   * order, across every assigned partition. Set it to the topic's partition
+   * count to get the parallelism a partition promises even inside one
+   * process: ordering is per partition, so running partitions side by side
+   * breaks nothing, while two orders no longer wait for each other's PSP
+   * call. More than the assigned partitions buys nothing.
+   */
+  concurrency?: number;
 }
+
+/** topic -> partitions this member currently owns. Empty until the group has assigned something. */
+export type Assignment = Record<string, number[]>;
 
 /**
  * Reads FoodFlow events for one consumer group and hands each to a handler.
@@ -60,6 +82,17 @@ export class EventConsumer {
   private readonly log: Logger;
   private readonly opts: EventConsumerOptions;
   private running = false;
+  private current: Assignment = {};
+
+  /**
+   * What the group gave this member at the last rebalance. Partitions are
+   * the unit of parallelism: with 3 partitions, a 4th instance in the group
+   * sits idle, and when one instance leaves, its partitions move to the
+   * survivors (a rebalance) without anyone being told.
+   */
+  get assignment(): Assignment {
+    return this.current;
+  }
 
   constructor(kafka: Kafka, opts: EventConsumerOptions) {
     this.opts = opts;
@@ -72,6 +105,19 @@ export class EventConsumer {
       sessionTimeout: 15_000,
       heartbeatInterval: 3_000,
     });
+    // Membership is invisible unless logged: these are the lines to read when
+    // "the consumer is up but nothing happens" (it may own no partition) or
+    // "events are slow" (the group rebalanced and paused everyone meanwhile).
+    const ev = this.consumer.events;
+    this.consumer.on(ev.GROUP_JOIN, ({ payload }) => {
+      this.current = payload.memberAssignment;
+      this.log.info(
+        { memberId: payload.memberId, leader: payload.isLeader, protocol: payload.groupProtocol, assignment: payload.memberAssignment },
+        "joined consumer group",
+      );
+    });
+    this.consumer.on(ev.REBALANCING, ({ payload }) => this.log.info({ memberId: payload.memberId }, "group rebalancing: partitions are being reassigned"));
+    this.consumer.on(ev.CRASH, ({ payload }) => this.log.error({ err: payload.error, restart: payload.restart }, "consumer crashed"));
   }
 
   async start(handler: EventHandler): Promise<void> {
@@ -80,6 +126,7 @@ export class EventConsumer {
     await this.consumer.connect();
     await this.consumer.subscribe({ topics: [...this.opts.topics], fromBeginning: this.opts.fromBeginning ?? false });
     await this.consumer.run({
+      partitionsConsumedConcurrently: this.opts.concurrency ?? 1,
       eachMessage: (payload) => this.handle(payload, handler),
     });
     this.log.info({ topics: this.opts.topics }, "consumer started");
@@ -88,6 +135,7 @@ export class EventConsumer {
   async stop(): Promise<void> {
     if (!this.running) return;
     this.running = false;
+    this.current = {};
     await this.consumer.disconnect();
     this.log.info("consumer stopped");
   }
@@ -99,6 +147,7 @@ export class EventConsumer {
       offset: message.offset,
       timestamp: Number(message.timestamp),
       headers: decodeHeaders(message.headers),
+      recordKey: message.key?.toString("utf8") ?? null,
     };
 
     let event: FoodFlowEvent;
@@ -113,6 +162,12 @@ export class EventConsumer {
     }
 
     const log = this.log.child({ eventId: event.id, type: event.type, key: event.key, partition, offset: message.offset });
+    if (ctx.recordKey !== event.key) {
+      log.warn(
+        { recordKey: ctx.recordKey, expectedPartition: partitionFor(event.key) },
+        "record key differs from the event key: this event was partitioned by the wrong key and may be out of order with the rest of its aggregate",
+      );
+    }
     try {
       await handler(event, ctx);
       log.debug("event handled");
