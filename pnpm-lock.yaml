@@ -299,6 +299,12 @@ importers:
       '@foodflow/config':
         specifier: workspace:*
         version: link:../../packages/config
+      '@foodflow/event-contracts':
+        specifier: workspace:*
+        version: link:../../packages/event-contracts
+      '@foodflow/kafka':
+        specifier: workspace:*
+        version: link:../../packages/kafka
       '@foodflow/logger':
         specifier: workspace:*
         version: link:../../packages/logger
@@ -342,6 +348,12 @@ importers:
       '@foodflow/config':
         specifier: workspace:*
         version: link:../../packages/config
+      '@foodflow/event-contracts':
+        specifier: workspace:*
+        version: link:../../packages/event-contracts
+      '@foodflow/kafka':
+        specifier: workspace:*
+        version: link:../../packages/kafka
       '@foodflow/logger':
         specifier: workspace:*
         version: link:../../packages/logger

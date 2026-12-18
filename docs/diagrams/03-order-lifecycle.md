@@ -35,13 +35,14 @@ stateDiagram-v2
 Terminal states: `PAYMENT_FAILED`, `REFUNDED`, `DELIVERED`. `CANCELLED` without a payment attached is terminal
 in practice (no exit is ever taken); with one attached it always continues to `REFUND_PENDING`.
 
-## Event flow (Phase 6 target)
+## Event flow (as built in 6.3, delivery and notification still target)
 
-Phase 5 built this flow with synchronous HTTP calls between the services (payment-service calls
-`POST /internal/orders/:id/payment`; order-service calls `POST /internal/payments/:id/refund`). Phase 6 replaces
-each call with an event on one of the topics in [infrastructure/kafka/topics.sh](../../infrastructure/kafka/topics.sh):
-`foodflow.orders`, `foodflow.payments`, `foodflow.deliveries`, all keyed by `orderId`, so one order's events stay
-ordered on one partition. The handlers that apply them are already idempotent by state (Phase 5.4, 5.6).
+Phase 5 built this flow with synchronous HTTP calls between the services. Since 6.3 every call between
+order-service and payment-service is an event on `foodflow.orders` or `foodflow.payments`, keyed by `orderId`,
+so one order's events stay ordered on one partition; delivery and notification (`foodflow.deliveries`) are
+still to come. The charge itself is still an HTTP request from the customer (they choose how to pay);
+payment-service knows the order from its projection, fed by `order.created`. Steps 3 and 15 carry a known
+gap: the publish happens after the commit and is not guaranteed until the outbox (6.5).
 
 ```mermaid
 sequenceDiagram
@@ -57,22 +58,26 @@ sequenceDiagram
 
   C->>G: POST /orders (Idempotency-Key)
   G->>O: POST /orders (x-user-id)
-  O->>O: validate cart via Menu, save order + outbox row (1 tx)
+  O->>O: validate cart via Menu, save order + history (1 tx)
+  O->>K: foodflow.orders · order.created (key orderId), after the commit
   O-->>C: 201 { orderId, status: CREATED }
-  O->>K: foodflow.orders · order.created (key orderId)
-  K->>P: order.created
-  P->>P: processed before? skip · charge via PSP (key = payment id)
-  P->>K: foodflow.payments · payment.succeeded / payment.failed
-  K->>O: → PAID / PAYMENT_FAILED
-  K->>N: "Order confirmed"
+  K->>P: order.created → order_charges projection (upsert)
+  C->>G: POST /payments { orderId, paymentMethod } (Idempotency-Key)
+  G->>P: POST /payments
+  P->>P: read the projection (409 ORDER_NOT_READY if not heard yet), find-or-create the payment row
+  P->>K: foodflow.payments · payment.initiated (before the charge)
+  P->>P: charge via PSP (key = payment id), record the answer
+  P->>K: foodflow.payments · payment.succeeded / payment.failed, then mark published
+  P-->>C: 201 SUCCEEDED | 402 PAYMENT_DECLINED
+  K->>O: payment.initiated → PAYMENT_PENDING; payment.succeeded → PAID (publishes order.paid)
+  K->>N: "Order confirmed" (target)
   R->>O: POST /orders/:id/accept | reject (or acceptance timeout)
-  O->>K: foodflow.orders · order.accepted / order.rejected
-  K->>D: assign partner
-  K->>N: "Restaurant accepted"
-  O->>K: foodflow.orders · order.refund_requested (on reject / cancel after payment)
-  K->>P: refund via PSP (key refund:paymentId)
+  O->>K: foodflow.orders · order.accepted, or order.rejected { paymentId } after writing REFUND_PENDING
+  K->>D: assign partner (target)
+  K->>P: order.rejected / order.cancelled with a paymentId → refund via PSP (key refund:paymentId), by state
   P->>K: foodflow.payments · payment.refunded
-  K->>O: → REFUNDED
+  K->>O: → REFUNDED (publishes order.refunded)
+  K->>P: order.paid / accepted / refunded → projection status
   D->>K: foodflow.deliveries · delivery.assigned / picked_up / delivered
   K->>O: → PARTNER_ASSIGNED / PICKED_UP / DELIVERED
   K->>N: "Delivered"

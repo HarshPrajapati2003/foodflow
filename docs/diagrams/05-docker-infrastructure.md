@@ -54,22 +54,25 @@ flowchart LR
     GW -->|/cart/*| CS["cart-service :4005<br/>no SQL; hash per user, Lua, TTL"]
     CS -->|cart:&lt;userId&gt; 7d sliding| REDIS
     CS -->|GET /internal/items/:id<br/>2s timeout ×3, budget, breaker| MS
-    GW -->|/orders/*| OS["order-service :4006<br/>checkout, state machine, history,<br/>owner queue, acceptance timeout,<br/>compensation + refund sweep"]
+    GW -->|/orders/*| OS["order-service :4006<br/>checkout, state machine, history,<br/>owner queue, acceptance timeout,<br/>compensation intent + refund sweep,<br/>consumer group order-service.payments"]
     OS --> PG
     OS -->|GET+DELETE /internal/carts/:userId| CS
     OS -->|GET /internal/users/:id/addresses/:id| US
     OS -->|GET /internal/restaurants/:id| RS
     OS -->|GET /internal/items/:id| MS
-    OS -->|POST /internal/payments/:id/refund<br/>key refund:paymentId, by-state idempotent| PS
-    GW -->|/payments/*| PS["payment-service :4007<br/>one payment per order, refunds,<br/>mock PSP in-process"]
+    OS -.->|foodflow.orders<br/>order.created / paid / accepted /<br/>rejected / cancelled / refunded| KAFKA
+    KAFKA -.->|foodflow.payments<br/>payment.initiated / succeeded /<br/>failed / refunded| OS
+    GW -->|/payments/*| PS["payment-service :4007<br/>one payment per order, refunds,<br/>mock PSP in-process, order_charges projection,<br/>consumer group payment-service.orders"]
     PS --> PG
-    PS -->|GET /internal/orders/:id<br/>POST /internal/orders/:id/payment (by-state idempotent)| OS
+    PS -.->|foodflow.payments| KAFKA
+    KAFKA -.->|foodflow.orders| PS
+    TOPICS["kafka-topics job<br/>topics.sh, --if-not-exists"] -.->|runs once before OS and PS start| KAFKA
     MIG["migrate job (profile tools)<br/>prisma migrate deploy ×6"] -.->|on demand, before a release| PG
     GW -.->|GET jwks, cached| AUTH
     AUTH --> PG[(postgres:17<br/>auth_db · user_db · restaurant_db · menu_db · order_db · payment_db)]
     AUTH -.->|secret file| KEY[/"/run/secrets/jwt_private_key"/]
     RS -.->|Phase 7| REDIS[(redis:7 AOF everysec<br/>cache + cart store)]
-    RS -.->|Phase 6| KAFKA[(kafka 3.9 KRaft)]
+    RS -.->|Phase 6.x| KAFKA[(kafka 3.9 KRaft<br/>auto-create off, 3 partitions, 7 days)]
     KAFKA --> KUI["kafka-ui :8080"]
   end
 ```

@@ -1,10 +1,13 @@
 import type { Server } from "node:http";
 import { InternalClient } from "@foodflow/common";
+import { TOPICS } from "@foodflow/event-contracts";
+import { createKafka, EventConsumer, EventProducer } from "@foodflow/kafka";
 import { createLogger, type Logger } from "@foodflow/logger";
 import { createApp } from "./app.js";
 import { type Env, loadConfig } from "./config.js";
 import { createDb, pingDb } from "./db.js";
-import { HttpAddressClient, HttpCartClient, HttpItemClient, HttpPaymentClient, HttpRestaurantClient } from "./dependencies/clients.js";
+import { HttpAddressClient, HttpCartClient, HttpItemClient, HttpRestaurantClient } from "./dependencies/clients.js";
+import { paymentEventHandler } from "./events/payment-consumer.js";
 import { IdempotencyRepository } from "./idempotency/idempotency-repository.js";
 import { OrderRepository } from "./orders/order-repository.js";
 import { OrderService } from "./orders/order-service.js";
@@ -21,20 +24,28 @@ function internal(env: Env, logger: Logger, dependency: string, baseUrl: string)
   });
 }
 
-/** Bootstrap: config → logger → db → app → listen → signal → drain → disconnect → exit. */
-function main(): void {
+/** Bootstrap: config → logger → db → kafka → app → listen → consume → signal → stop consuming → drain → disconnect → exit. */
+async function main(): Promise<void> {
   const env = loadConfig();
   const logger = createLogger({ serviceName: env.SERVICE_NAME, level: env.LOG_LEVEL, env: env.NODE_ENV });
   const state = { shuttingDown: false };
 
   const db = createDb(env.DATABASE_URL);
 
+  // One Kafka handle, one producer, one consumer group (6.3). The producer is
+  // connected before we listen: a request that cannot publish still succeeds
+  // (the fact is committed; the sweeps and 6.5's outbox carry it), but a
+  // service that cannot reach the broker at boot should say so now.
+  const kafka = createKafka({ clientId: env.SERVICE_NAME, brokers: env.KAFKA_BROKERS, logger });
+  const events = new EventProducer(kafka, { logger });
+  await events.connect();
+
   const clients = {
     cart: new HttpCartClient(internal(env, logger, "cart-service", env.CART_SERVICE_URL)),
     addresses: new HttpAddressClient(internal(env, logger, "user-service", env.USER_SERVICE_URL)),
     restaurants: new HttpRestaurantClient(internal(env, logger, "restaurant-service", env.RESTAURANT_SERVICE_URL)),
     items: new HttpItemClient(internal(env, logger, "menu-service", env.MENU_SERVICE_URL)),
-    payments: new HttpPaymentClient(internal(env, logger, "payment-service", env.PAYMENT_SERVICE_URL)),
+    events,
   };
   const service = new OrderService(new OrderRepository(db), clients, { deliveryFeeMinor: env.DELIVERY_FEE_MINOR }, logger);
 
@@ -51,8 +62,8 @@ function main(): void {
         if (state.shuttingDown) throw new Error("shutting down");
       },
       database: () => pingDb(db),
-      // The five upstreams are NOT readiness checks: an open circuit to menu-service
-      // must not take order reads and cancels offline with it (see concepts, 4.5).
+      // The four upstreams and the broker are NOT readiness checks: an open circuit
+      // to menu-service must not take order reads and cancels offline with it (4.5).
     },
   });
 
@@ -61,6 +72,13 @@ function main(): void {
   });
   server.keepAliveTimeout = 65_000;
   server.headersTimeout = 66_000;
+
+  // The payment-event consumer: group "<service>.payments", one bookmark per
+  // partition of foodflow.payments. Started after listen so a slow group join
+  // never delays /health/live; every handler is idempotent by state, so the
+  // at-least-once delivery underneath it is safe.
+  const consumer = new EventConsumer(kafka, { groupId: `${env.SERVICE_NAME}.payments`, topics: [TOPICS.payments], logger });
+  await consumer.start(paymentEventHandler({ service, logger }));
 
   // Expired idempotency keys are ignored on read; this just keeps the table small.
   // An interval is enough for one instance; with N instances it runs N times,
@@ -91,16 +109,17 @@ function main(): void {
   }, env.ACCEPT_SWEEP_INTERVAL_MS);
   acceptance.unref();
 
-  // The refund sweep (5.6): the compensation's guarantee. Reject, cancel and
-  // the acceptance sweep try the refund inline; whatever did not finish
-  // (payment-service down, PSP silent, charge still unsettled, a crash
-  // between the two writes) is picked up here until it is REFUNDED. Same
+  // The refund sweep (5.6, by event since 6.3): the compensation's guarantee.
+  // Reject, cancel and the acceptance sweep publish the request inline;
+  // whatever is still owed after a while (broker down, payment-service down
+  // or the charge unsettled when it heard, a crash between the two writes)
+  // is published again here until payment.refunded closes it. Same
   // multi-instance caveat: harmless repeats, Phase 11 makes it one job.
   const refunds = setInterval(() => {
     service
-      .settleRefunds()
-      .then(({ refunded, pending }) => {
-        if (refunded > 0 || pending > 0) logger.info({ refunded, pending }, "refund sweep");
+      .settleRefunds(env.REFUND_SWEEP_INTERVAL_MS / 3)
+      .then(({ requested, failed }) => {
+        if (requested > 0 || failed > 0) logger.info({ requested, failed }, "refund sweep re-asked for refunds still owed");
       })
       .catch((err: unknown) => logger.warn({ err }, "refund sweep failed"));
   }, env.REFUND_SWEEP_INTERVAL_MS);
@@ -117,21 +136,29 @@ function main(): void {
     }, env.SHUTDOWN_TIMEOUT_MS);
     forceExit.unref();
 
-    server.close((err) => {
-      if (err) {
-        logger.error({ err }, "error while closing server");
+    // Order matters: stop taking events (the group rebalances to the other
+    // instances), finish in-flight requests, then let go of the producer and
+    // the pool. Stopping the consumer first means no handler is mid-flight
+    // when the pool closes.
+    consumer
+      .stop()
+      .catch((err: unknown) => logger.warn({ err }, "error stopping consumer"))
+      .then(
+        () =>
+          new Promise<void>((resolve, reject) => {
+            server.close((err) => (err ? reject(err) : resolve()));
+          }),
+      )
+      .then(() => events.disconnect())
+      .then(() => db.$disconnect())
+      .then(() => {
+        logger.info("connections drained, producer and pool closed, exiting");
+        process.exit(0);
+      })
+      .catch((err: unknown) => {
+        logger.error({ err }, "error during shutdown");
         process.exit(1);
-      }
-      db.$disconnect()
-        .then(() => {
-          logger.info("connections drained, pool closed, exiting");
-          process.exit(0);
-        })
-        .catch((disconnectErr: unknown) => {
-          logger.error({ err: disconnectErr }, "error closing db pool");
-          process.exit(1);
-        });
-    });
+      });
   };
 
   process.on("SIGTERM", shutdown);
@@ -146,9 +173,7 @@ function main(): void {
   });
 }
 
-try {
-  main();
-} catch (err) {
+main().catch((err: unknown) => {
   console.error(err instanceof Error ? err.message : err);
   process.exit(1);
-}
+});

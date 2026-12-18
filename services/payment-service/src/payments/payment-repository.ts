@@ -68,9 +68,27 @@ export class PaymentRepository {
     return row;
   }
 
-  /** For internal callers (order-service asking for a refund): any payment, by id. */
+  /** For the order-event consumer (a refund request names a payment id): any payment, by id. */
   findById(id: string): Promise<PaymentRecord | null> {
     return this.db.payment.findUnique({ where: { id } });
+  }
+
+  /** The one payment an order has, if any. */
+  findByOrder(orderId: string): Promise<PaymentRecord | null> {
+    return this.db.payment.findUnique({ where: { orderId } });
+  }
+
+  /**
+   * Settled payments whose outcome was never published (6.3): the rows the
+   * outcome sweep republishes. "Older than" keeps the sweep off a row whose
+   * request is publishing right now. Small table of exceptions; a scan is fine.
+   */
+  findSettledUnpublished(olderThan: Date, limit = 100): Promise<PaymentRecord[]> {
+    return this.db.payment.findMany({
+      where: { status: { in: ["SUCCEEDED", "FAILED"] }, orderNotifiedAt: null, updatedAt: { lt: olderThan } },
+      orderBy: { updatedAt: "asc" },
+      take: limit,
+    });
   }
 
   /** The money went back (5.6). Compare-and-set from SUCCEEDED; a lost race re-reads, like settle(). */
@@ -86,7 +104,7 @@ export class PaymentRepository {
     return row;
   }
 
-  /** order-service has acknowledged the outcome; nothing is owed to it any more. Idempotent: a second ack is harmless. */
+  /** The outcome has been published (6.3; acknowledged over HTTP before that); nothing is owed to the world any more. Idempotent: a second mark is harmless. */
   markOrderNotified(id: string): Promise<PaymentRecord> {
     return this.db.payment.update({ where: { id }, data: { orderNotifiedAt: new Date(), version: { increment: 1 } } });
   }

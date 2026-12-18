@@ -10,10 +10,10 @@ import {
   type HealthCheck,
   type IdempotencyOptions,
 } from "@foodflow/common";
+import type { EventPublisher } from "@foodflow/kafka";
 import type { Db } from "./db.js";
-import type { OrderClient } from "./dependencies/order-client.js";
 import { IdempotencyRepository } from "./idempotency/idempotency-repository.js";
-import { internalRouter } from "./payments/internal-router.js";
+import { OrderChargeRepository } from "./orders/order-charge-repository.js";
 import { PaymentRepository } from "./payments/payment-repository.js";
 import { paymentRouter } from "./payments/payment-router.js";
 import { PaymentService } from "./payments/payment-service.js";
@@ -22,11 +22,24 @@ import type { PaymentProvider } from "./psp/provider.js";
 export interface AppDeps {
   logger: Logger;
   db: Db;
-  orders: OrderClient;
   psp: PaymentProvider;
+  /** Where payment events go (6.3). Tests pass a recorder; server.ts the Kafka producer. */
+  events: EventPublisher;
   idempotency: IdempotencyOptions;
+  /** Supplied by server.ts so the consumer and the outcome sweep share the instance; tests let createApp build one. */
+  service?: PaymentService;
   readinessChecks?: Record<string, HealthCheck>;
   version?: string;
+}
+
+export function buildService(deps: Pick<AppDeps, "db" | "psp" | "events" | "logger">): PaymentService {
+  return new PaymentService({
+    payments: new PaymentRepository(deps.db),
+    charges: new OrderChargeRepository(deps.db),
+    psp: deps.psp,
+    events: deps.events,
+    logger: deps.logger,
+  });
 }
 
 /** Build without listening (tests drive it with Supertest; server.ts owns the port). */
@@ -49,10 +62,9 @@ export function createApp(deps: AppDeps): Express {
 
   app.use(express.json({ limit: "4kb" })); // an order id and a method token
 
-  const service = new PaymentService(new PaymentRepository(deps.db), deps.orders, deps.psp, deps.logger);
+  const service = deps.service ?? buildService(deps);
   app.use("/payments", paymentRouter(service, new IdempotencyRepository(deps.db, deps.idempotency)));
-  // Private-network only (no gateway route for "/internal"): order-service asks for refunds here (5.6).
-  app.use("/internal", internalRouter(service));
+  // No /internal router any more (6.3): refunds are asked for by order events, outcomes answered by payment events.
 
   app.use(notFoundHandler());
   app.use(errorHandler(deps.logger));

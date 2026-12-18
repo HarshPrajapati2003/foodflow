@@ -15,8 +15,11 @@ export const envSchema = baseEnvSchema.extend({
   USER_SERVICE_URL: z.url(),
   RESTAURANT_SERVICE_URL: z.url(),
   MENU_SERVICE_URL: z.url(),
-  /** The compensation's dependency (5.6): refunds are asked of payment-service's /internal endpoint. */
-  PAYMENT_SERVICE_URL: z.url(),
+  /** The broker(s), comma-separated (6.3): order facts leave through here, payment facts arrive from here. */
+  KAFKA_BROKERS: z
+    .string()
+    .min(1)
+    .transform((s) => s.split(",").map((b) => b.trim()).filter(Boolean)),
   ...internal,
   /** Flat delivery fee in minor units. */
   DELIVERY_FEE_MINOR: z.coerce.number().int().min(0).max(100_000).default(3_000),
@@ -28,7 +31,7 @@ export const envSchema = baseEnvSchema.extend({
   ACCEPT_TIMEOUT_SECONDS: z.coerce.number().int().min(10).max(86_400).default(600),
   /** How often the acceptance sweep runs. */
   ACCEPT_SWEEP_INTERVAL_MS: z.coerce.number().int().min(1_000).max(3_600_000).default(15_000),
-  /** How often orders that are owed a refund are retried (5.6): those whose inline compensation did not finish. */
+  /** How often orders still owed a refund have their request published again (5.6; by event since 6.3). */
   REFUND_SWEEP_INTERVAL_MS: z.coerce.number().int().min(1_000).max(3_600_000).default(15_000),
 });
 

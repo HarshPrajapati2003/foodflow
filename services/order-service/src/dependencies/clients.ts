@@ -1,4 +1,4 @@
-import { type CallContext, type InternalClient, UpstreamRejectedError } from "@foodflow/common";
+import type { CallContext, InternalClient } from "@foodflow/common";
 
 /**
  * Checkout's four questions, each a small interface so tests use fakes and
@@ -59,24 +59,6 @@ export interface ItemClient {
   find(id: string, ctx: CallContext): Promise<ItemSummary | null>;
 }
 
-/** What payment-service answers to a refund request (5.6): REFUNDED (money went back) or FAILED (none was ever taken). */
-export interface RefundOutcome {
-  id: string;
-  status: "REFUNDED" | "FAILED";
-  refundRef: string | null;
-  amountMinor: number;
-  currency: string;
-}
-export interface PaymentClient {
-  /**
-   * Ask for the money back. `null` means "not settled yet, ask again later"
-   * (the PSP has not answered the original charge). Throws when
-   * payment-service cannot be reached or answers something unexpected; the
-   * caller decides whether to defer (the sweep retries) or fail.
-   */
-  refund(paymentId: string, ctx: CallContext): Promise<RefundOutcome | null>;
-}
-
 export class HttpCartClient implements CartClient {
   constructor(private readonly client: InternalClient) {}
   async get(userId: string, ctx: CallContext): Promise<CartSnapshot> {
@@ -108,26 +90,6 @@ export class HttpRestaurantClient implements RestaurantClient {
   async find(id: string, ctx: CallContext): Promise<RestaurantSummary | null> {
     const body = await this.client.get<{ data: { restaurant: RestaurantSummary } }>(`/internal/restaurants/${encodeURIComponent(id)}`, ctx);
     return body?.data.restaurant ?? null;
-  }
-}
-
-export class HttpPaymentClient implements PaymentClient {
-  constructor(private readonly client: InternalClient) {}
-  async refund(paymentId: string, ctx: CallContext): Promise<RefundOutcome | null> {
-    try {
-      // The key makes the POST retryable: a refund asked twice is one refund, by payment-service's own rule.
-      const body = await this.client.post<{ data: { payment: RefundOutcome } }>(
-        `/internal/payments/${encodeURIComponent(paymentId)}/refund`,
-        {},
-        { ...ctx, idempotencyKey: `refund:${paymentId}` },
-      );
-      if (!body) throw new Error("payment-service answered a refund with no body");
-      return body.data.payment;
-    } catch (err) {
-      // "Not settled yet" is an answer we expect; everything else (404 = our data is wrong, 5xx, timeout) propagates.
-      if (err instanceof UpstreamRejectedError && err.status === 409 && err.upstream?.code === "PAYMENT_UNSETTLED") return null;
-      throw err;
-    }
   }
 }
 

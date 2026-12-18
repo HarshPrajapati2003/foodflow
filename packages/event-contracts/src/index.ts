@@ -26,6 +26,7 @@ export const EVENTS = {
   "order.rejected": orders.orderRejected,
   "order.cancelled": orders.orderCancelled,
   "order.refunded": orders.orderRefunded,
+  "payment.initiated": payments.paymentInitiated,
   "payment.succeeded": payments.paymentSucceeded,
   "payment.failed": payments.paymentFailed,
   "payment.refunded": payments.paymentRefunded,

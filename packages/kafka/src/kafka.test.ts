@@ -227,12 +227,20 @@ describe("failure modes", () => {
 
   it("does not create a topic that topics.sh did not: publishing to an unknown topic fails", async () => {
     const impatient = createKafka({ clientId: "kafka-tests-impatient", brokers, logger, retry: { retries: 1, initialRetryTime: 100 } });
-    const producer = new EventProducer(impatient, { logger, topicFor: () => "test.does.not.exist" });
+    const producer = new EventProducer(impatient, { logger, topicFor: () => "test.does.not.exist", publishTimeoutMs: 2_000 });
     await producer.connect();
     try {
-      await expect(producer.publish(accepted(randomUUID()))).rejects.toThrow(/topic/i);
+      // kafkajs retries the unknown topic (it might appear) until the publish deadline cuts it off.
+      await expect(producer.publish(accepted(randomUUID()))).rejects.toThrow(/topic|did not settle/i);
     } finally {
       await producer.disconnect();
+    }
+    const admin = kafka.admin();
+    await admin.connect();
+    try {
+      expect(await admin.listTopics()).not.toContain("test.does.not.exist");
+    } finally {
+      await admin.disconnect();
     }
   });
 });

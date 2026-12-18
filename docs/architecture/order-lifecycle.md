@@ -35,14 +35,15 @@ stateDiagram-v2
   CANCELLED --> REFUND_PENDING : if money was taken
 ```
 
-Where we are (Milestone 5.6): the payment edges are live, driven synchronously (payment-service calls
-`POST /internal/orders/:id/payment` with PENDING before charging and SUCCEEDED / FAILED after; order-service
-applies them as the SYSTEM actor, idempotent by state), so are PAID → ACCEPTED / REJECTED by the restaurant
-owner and the acceptance timeout (SYSTEM rejects after `ACCEPT_TIMEOUT_SECONDS`), and so is the compensation:
-REJECTED → REFUND_PENDING and CANCELLED → REFUND_PENDING are written by SYSTEM as the intent, order-service
-asks payment-service for the refund (`POST /internal/payments/:id/refund`), and REFUND_PENDING → REFUNDED
-records the outcome (amount and refund reference, or "nothing to refund" when the charge never succeeded).
-Whatever does not finish inline is finished by the refund sweep. Every state the diagram draws before the
+Where we are (Milestone 6.3): the payment edges are live and driven by events (payment-service publishes
+`payment.initiated` before charging and `payment.succeeded` / `payment.failed` after; order-service applies them
+as the SYSTEM actor, idempotent by state, and publishes `order.paid` / `order.payment_failed`), so are
+PAID → ACCEPTED / REJECTED by the restaurant owner and the acceptance timeout (SYSTEM rejects after
+`ACCEPT_TIMEOUT_SECONDS`), and so is the compensation: REJECTED → REFUND_PENDING and CANCELLED → REFUND_PENDING
+are written by SYSTEM as the intent, the fact (`order.rejected` / `order.cancelled` carrying the payment id) is
+published, payment-service refunds on hearing it and publishes `payment.refunded`, and REFUND_PENDING → REFUNDED
+records the outcome (amount and refund reference, or "nothing to refund" when `payment.failed` arrives instead).
+A request still owed is republished by the refund sweep until the outcome arrives. Every state the diagram draws before the
 kitchen (PREPARING onwards) is now reachable. Phase 6 replaces the calls between services with the events
 named on the edges above; the handlers stay the same.
 

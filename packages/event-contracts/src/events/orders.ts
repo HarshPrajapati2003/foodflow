@@ -82,10 +82,11 @@ export const orderCancelled = defineEvent({
   key: (d) => d.orderId,
 });
 
+/** The refund is closed. amountMinor 0 and refundRef null mean "nothing to refund: the charge never succeeded". */
 export const orderRefunded = defineEvent({
   type: "order.refunded",
   topic: TOPICS.orders,
   version: 1,
-  schema: z.object({ ...orderRef, paymentId: uuid, amountMinor: minorUnits, currency, refundRef: z.string().min(1).max(64) }),
+  schema: z.object({ ...orderRef, paymentId: uuid, amountMinor: minorUnits, currency, refundRef: z.string().min(1).max(64).nullable() }),
   key: (d) => d.orderId,
 });

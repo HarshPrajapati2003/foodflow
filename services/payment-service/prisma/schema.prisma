@@ -43,9 +43,11 @@ model Payment {
   // The PSP's id for the refund (5.6), and when it was recorded.
   refundRef       String?       @map("refund_ref") @db.VarChar(64)
   refundedAt      DateTime?     @map("refunded_at") @db.Timestamptz(3)
-  // When order-service acknowledged the outcome. NULL on a settled payment means
-  // the order does not know yet (it was down, or it refused): the rows a
-  // reconciliation job, and 5.6's refunds, will look for.
+  // When the outcome (payment.succeeded / payment.failed) was PUBLISHED (6.3;
+  // before that: when order-service acknowledged it over HTTP). NULL on a
+  // settled payment means the world does not know yet: the rows the outcome
+  // sweep republishes. The column keeps its name: renaming it is a migration
+  // with no behaviour to buy.
   orderNotifiedAt DateTime?     @map("order_notified_at") @db.Timestamptz(3)
   // Optimistic lock (as on orders, 5.3): every write is a compare-and-set.
   version         Int           @default(0)
@@ -83,4 +85,23 @@ model IdempotencyKey {
   @@unique([customerId, key])
   @@index([expiresAt])
   @@map("idempotency_keys")
+}
+
+// The charging view of an order (6.3): a PROJECTION built from order-service's
+// events (order.created, then every status change it publishes). Paying reads
+// this row instead of asking order-service over HTTP, so payment-service's
+// availability no longer depends on order-service's. The row is a copy, never
+// the truth: order_db is. Amount and currency never change after checkout, so
+// the copy cannot go stale where it matters; `status` is "as last heard".
+model OrderCharge {
+  orderId      String   @id @map("order_id") @db.Uuid
+  customerId   String   @map("customer_id") @db.Uuid
+  restaurantId String   @map("restaurant_id") @db.Uuid
+  amountMinor  Int      @map("amount_minor")
+  currency     String   @db.Char(3)
+  status       String   @db.VarChar(20)
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt    DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@map("order_charges")
 }

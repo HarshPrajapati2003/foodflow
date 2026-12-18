@@ -20,6 +20,8 @@
     "db:studio": "prisma studio"
   },
   "dependencies": {
+    "@foodflow/event-contracts": "workspace:*",
+    "@foodflow/kafka": "workspace:*",
     "@foodflow/common": "workspace:*",
     "@foodflow/config": "workspace:*",
     "@foodflow/logger": "workspace:*",

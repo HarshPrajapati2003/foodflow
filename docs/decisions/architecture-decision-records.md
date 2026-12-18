@@ -541,8 +541,8 @@ is written, because every handler is shaped by it.
    were built with and strip what they do not know (tolerant reader). Removing, renaming or re-typing a field
    is a new event type, never a version bump.
 2. `@foodflow/kafka` wraps kafkajs 2.2.4 and is the only package that imports it. `EventProducer`:
-   idempotent, `acks=all`, one in-flight request, bounded retries (about a minute worst case, so a caller
-   gets a failure it can act on), no auto-create, the Java-compatible murmur2 partitioner named explicitly,
+   idempotent, `acks=all`, one in-flight request, bounded retries and a publish deadline (10 s by default, so a
+   caller gets a failure it can act on while kafkajs keeps reconnecting underneath), no auto-create, the Java-compatible murmur2 partitioner named explicitly,
    and `parseEvent` on the way out so a hand-built object never reaches the wire. `EventConsumer`: a
    consumer group over named topics, decodes and validates each record, hands a typed `FoodFlowEvent` to one
    handler, commits after the handler returns (end of batch, and on a clean stop). A message that cannot be
@@ -566,6 +566,59 @@ topic and DLQ. Publishing after a database commit leaves a crash window in which
 published; 6.5's outbox closes it. Adding an event is one definition, one registry line and a package build
 before dependents see it. Consumers get `switch (event.type)` narrowing for free. The package's tests need
 the broker, like the services' tests need Postgres.
+
+## ADR-036: The saga runs on events (choreography): facts published after commit, a projection instead of a question, intent-then-fact for the refund, sweeps as the interim outbox
+
+**Status.** Accepted (Phase 6.3).
+**Context.** Phase 5 built checkout, payment, acceptance and refund as a synchronous saga: payment-service
+asked order-service what to charge and told it the outcome over `/internal`; order-service asked
+payment-service for refunds. Each call coupled the two services' availability and latency, and
+"where is this saga" lived in no one place (ADR-032, ADR-033). The contracts (ADR-035) and the topics
+(ADR-034) exist; the question was how the two services use them.
+**Decision.**
+1. **Choreography, not orchestration.** No saga coordinator. order-service publishes what happened to its
+   aggregate (`order.created`, `order.paid`, `order.payment_failed`, `order.accepted`, `order.rejected`,
+   `order.cancelled`, `order.refunded`); payment-service reacts and publishes what happened to its own
+   (`payment.initiated`, `payment.succeeded`, `payment.failed`, `payment.refunded`). Each service decides only
+   about its own rows. The policy "a paid order that will not be fulfilled is refunded" stays where it was:
+   order-service writes the intent (REFUND_PENDING) and publishes the fact carrying the payment id;
+   payment-service's reaction to that fact is the refund.
+2. **A projection instead of a question.** payment-service keeps `order_charges` (order id, customer,
+   amount, currency, status as last heard), fed by order events. `POST /payments` reads it and never calls
+   order-service. The price is eventual consistency made visible: an order placed a moment ago may answer
+   `409 ORDER_NOT_READY` (retry), and the projection's status can lag; the payment row outranks it for
+   "is this already paid". Amount and currency never change after checkout, so the copy cannot be wrong
+   where money is concerned.
+3. **Publish after commit, never inside the transaction, never failing the request.** A fact about a
+   committed row leaves after the commit. If the publish fails, the HTTP request still succeeds (the row is
+   true), the failure is logged at error, and: refund requests are republished by order-service's refund
+   sweep (orders still owed money), payment outcomes by payment-service's outcome sweep (settled rows not
+   yet marked published). `order.created` has no sweep: an order whose creation event was lost (the process died while the
+   publish was pending; a short broker outage only delays it) cannot be paid for. That gap is deliberate,
+   demonstrated in the 6.3 drill, and is what the outbox (6.5) closes.
+4. **Every handler idempotent by state, every contract-level "no" final.** A handler throws only for
+   infrastructure (database, PSP silent, broker) so the event is redelivered; an answer the state machine
+   refuses (a second payment id, an outcome for an order that moved on, a refund for an unknown payment) is
+   logged and dropped, because redelivery cannot change it. Two refusals are not "no" but "late", and are
+   handled: `payment.succeeded` for a CANCELLED/REJECTED order opens the refund (attach, REFUND_PENDING,
+   republish the fact), `payment.failed` for a REFUND_PENDING order closes it ("nothing to refund").
+5. **The `/internal` routers are gone** from both services, with the `InternalClient` and config that
+   served them. payment-service has no HTTP upstream at all. compose: both depend on the broker and on the
+   topics job having completed (the job left the `tools` profile for that); payment-service no longer
+   depends on order-service.
+**Alternatives considered.** An orchestrator service (one place to read the saga's state, one more service
+and one more single point; the state machine already records each order's progress). Keeping
+`GET /internal/orders/:id` as "a question is fine over HTTP" (true in general, but this question is on the
+payment path, and the whole point was to take order-service off it). Reacting to `order.created` by charging
+automatically (the architecture doc's original picture; FoodFlow's customer chooses a payment method, so
+the charge stays an HTTP request and the event only makes it possible). Publishing inside the transaction
+(a Kafka write cannot join a Postgres transaction; the outbox is the honest version and comes next).
+**Consequences.** Checkout and reject no longer wait on the other service; a dead payment-service leaves
+the request in the log, not in a sweep. Status is eventually consistent: the pay response says SUCCEEDED
+before the order says PAID, by milliseconds. With the broker down, a request that publishes waits for the
+producer's deadline (10 s) before answering; 6.5 moves publishing off the request path entirely.
+Tests drive handlers with events and assert what was published; no test needs a broker. Operators have two
+poor-man's outboxes to retire in 6.5.
 
 ## ADR-011: Transactional Outbox + idempotent consumers for at-least-once delivery
 

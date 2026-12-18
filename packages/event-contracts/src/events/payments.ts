@@ -20,6 +20,20 @@ const paymentRef = {
   provider: z.string().min(1).max(20),
 };
 
+/**
+ * A payment row exists and the PSP is about to be asked. Published BEFORE the
+ * charge (5.4's step 3): if the service dies between the two, the order
+ * already names the payment that may have taken its money, and nobody starts
+ * a second one.
+ */
+export const paymentInitiated = defineEvent({
+  type: "payment.initiated",
+  topic: TOPICS.payments,
+  version: 1,
+  schema: z.object(paymentRef),
+  key: (d) => d.orderId,
+});
+
 export const paymentSucceeded = defineEvent({
   type: "payment.succeeded",
   topic: TOPICS.payments,

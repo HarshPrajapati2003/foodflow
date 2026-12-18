@@ -183,10 +183,9 @@ services:
       USER_SERVICE_URL: http://user-service:4002
       RESTAURANT_SERVICE_URL: http://restaurant-service:4003
       MENU_SERVICE_URL: http://menu-service:4004
-      # Refunds (5.6). NOT in depends_on: payment-service already depends on
-      # order-service, and compose refuses a cycle. Both tolerate the other's
-      # absence (503 inline, the sweep retries), which is the point.
-      PAYMENT_SERVICE_URL: http://payment-service:4007
+      # Kafka (6.3): order facts out on foodflow.orders, payment facts in from
+      # foodflow.payments. No HTTP between order-service and payment-service any more.
+      KAFKA_BROKERS: kafka:9092
       INTERNAL_CALL_TIMEOUT_MS: 2000
       INTERNAL_CALL_MAX_ATTEMPTS: 3
       INTERNAL_BREAKER_FAILURE_THRESHOLD: 5
@@ -211,13 +210,19 @@ services:
         condition: service_healthy
       menu-service:
         condition: service_healthy
+      kafka:
+        condition: service_healthy
+      # The topics must exist before a consumer subscribes (auto-create is off).
+      kafka-topics:
+        condition: service_completed_successfully
     networks: [foodflow]
 
   # ---------------------------------------------------------------- Payment Service
-  # Takes the money (Phase 5.4, synchronous): one payment per order (UNIQUE
-  # order_id), the mock PSP in-process behind a provider interface with our
-  # payment id as its idempotency key, and order-service told before and after
-  # the charge over /internal (idempotent by state). Resumable from any step.
+  # Takes the money (Phase 5.4; over events since 6.3): one payment per order
+  # (UNIQUE order_id), the mock PSP in-process behind a provider interface with
+  # our payment id as its idempotency key. Orders are known from foodflow.orders
+  # (a projection in payment_db), outcomes announced on foodflow.payments.
+  # Resumable from any step. No dependency on order-service: that is the point.
   payment-service:
     build:
       context: .
@@ -230,11 +235,8 @@ services:
       PORT: 4007
       LOG_LEVEL: info
       DATABASE_URL: postgresql://payment_svc:${SERVICE_DB_PASSWORD}@postgres:5432/payment_db
-      ORDER_SERVICE_URL: http://order-service:4006
-      INTERNAL_CALL_TIMEOUT_MS: 2000
-      INTERNAL_CALL_MAX_ATTEMPTS: 3
-      INTERNAL_BREAKER_FAILURE_THRESHOLD: 5
-      INTERNAL_BREAKER_COOLDOWN_MS: 10000
+      KAFKA_BROKERS: kafka:9092
+      OUTCOME_SWEEP_INTERVAL_MS: 15000
       IDEMPOTENCY_TTL_HOURS: 24
       IDEMPOTENCY_LEASE_MS: 30000
       PSP_PROVIDER: mock
@@ -243,8 +245,10 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      order-service:
+      kafka:
         condition: service_healthy
+      kafka-topics:
+        condition: service_completed_successfully
     networks: [foodflow]
   # ---------------------------------------------------------------- Migrations (job)
   # Not a long-running service: "docker compose run --rm migrate" applies every
@@ -270,12 +274,13 @@ services:
     networks: [foodflow]
   # ---------------------------------------------------------------- Kafka topics (job)
   # Topics are code (infrastructure/kafka/topics.sh), created explicitly here
-  # because the broker has auto-create OFF. "docker compose run --rm kafka-topics"
-  # before a release, like migrate; idempotent (--if-not-exists).
+  # because the broker has auto-create OFF. Idempotent (--if-not-exists). Unlike
+  # migrate it is NOT behind a profile: the consuming services (6.3) depend on it
+  # having completed, so "docker compose up" runs it once before they start.
+  # "pnpm kafka:topics" (docker compose run --rm kafka-topics) still runs it by hand.
   kafka-topics:
     image: apache/kafka:3.9.1
     container_name: foodflow-kafka-topics
-    profiles: ["tools"]
     entrypoint: ["/bin/sh", "/topics.sh"]
     environment:
       KAFKA_BOOTSTRAP: kafka:9092

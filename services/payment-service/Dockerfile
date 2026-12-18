@@ -20,6 +20,8 @@ COPY pnpm-lock.yaml pnpm-workspace.yaml package.json ./
 COPY packages/config/package.json   packages/config/
 COPY packages/logger/package.json   packages/logger/
 COPY packages/common/package.json   packages/common/
+COPY packages/event-contracts/package.json packages/event-contracts/
+COPY packages/kafka/package.json    packages/kafka/
 COPY services/payment-service/package.json services/payment-service/
 RUN --mount=type=cache,id=pnpm-store,target=/root/.local/share/pnpm/store \
     pnpm install --frozen-lockfile --filter "@foodflow/payment-service..."
@@ -30,6 +32,8 @@ COPY tsconfig.base.json ./
 COPY packages/config   packages/config
 COPY packages/logger   packages/logger
 COPY packages/common   packages/common
+COPY packages/event-contracts packages/event-contracts
+COPY packages/kafka    packages/kafka
 COPY services/payment-service services/payment-service
 # prisma.config.ts resolves DATABASE_URL eagerly, even for "prisma generate", which
 # never connects. Build-stage only: the runtime stage gets the real URL from compose.

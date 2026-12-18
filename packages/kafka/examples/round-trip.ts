@@ -14,7 +14,7 @@ import { createEvent, TOPICS } from "@foodflow/event-contracts";
 import { createLogger } from "@foodflow/logger";
 import { createKafka, EventConsumer, EventProducer } from "../src/index.js";
 
-const logger = createLogger({ serviceName: "kafka-example", level: "warn" });
+const logger = createLogger({ serviceName: "kafka-example", level: process.env["LOG_LEVEL"] ?? "warn" }); // LOG_LEVEL=debug shows every kafkajs step
 const kafka = createKafka({ clientId: "kafka-example", brokers: (process.env["KAFKA_BROKERS"] ?? "localhost:29092").split(","), logger });
 
 const orderId = randomUUID();

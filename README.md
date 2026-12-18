@@ -74,6 +74,8 @@ pnpm install
 pnpm --filter @foodflow/auth-service keys:generate   # once; RS256 signing key (git-ignored)
 pnpm infra:up                      # docker compose up -d --build
 pnpm db:migrate:deploy             # all four Prisma services from the host; once per schema change, never on container boot
+# Topics are created by the kafka-topics job, which "docker compose up" runs once before order-service and
+# payment-service start (auto-create is off); "pnpm kafka:topics" runs it by hand after a broker volume reset.
 docker compose run --rm migrate    # the same, as a one-shot job inside the compose network (no host .env needed)
 pnpm db:check                      # drift check: pending migrations, or schema.prisma edited without a migration
 pnpm seed:demo                     # demo owner + two published restaurants with menus, created through nginx
@@ -169,6 +171,18 @@ sending, no auto-create) and an `EventConsumer` (one group, typed handler, at-le
 reported and skipped). Its tests run against the real broker on throwaway topics; ADR-035 has the choices.
 Try: `pnpm --filter @foodflow/kafka example` publishes three events for one order to `foodflow.orders` and reads
 them back; then look at the records and the `example-reader` group in Kafka UI.
+6.3 converts the saga: order-service publishes its facts after each commit (`order.created`, `order.paid`,
+`order.accepted`, `order.rejected`, `order.cancelled`, `order.refunded`, ...) and payment-service reacts, keeping a
+projection of orders in `payment_db` (`order_charges`, fed by `order.created`) so `POST /payments` never asks
+order-service anything, and publishing `payment.initiated` / `payment.succeeded` / `payment.failed` / `payment.refunded`
+that order-service applies as SYSTEM, idempotent by state. Both `/internal` routers are gone. Reject now answers
+REFUND_PENDING and the order becomes REFUNDED when `payment.refunded` arrives; a payment attempt for an order
+payments has not heard of yet is `409 ORDER_NOT_READY` (retry). Try: `docker compose stop payment-service`, reject a
+paid order, watch the group `payment-service.orders` show lag in Kafka UI, `start` it and see the refund land with no
+sweep; then `docker compose stop kafka`, place an order (201 after the 10 s publish deadline, "event not published" at error),
+try to pay (ORDER_NOT_READY), `restart order-service` while the broker is still down, then `start kafka`: the order
+can never be paid, because the fact died with the process. (Bring the broker back WITHOUT the restart and the
+pending publish lands late instead.) That lost `order.created` is the gap the outbox closes in 6.5. ADR-036 has the choices.
 Schema changes (Phase 4.6) are forward-only Prisma migrations committed next to the code, applied by a job
 (`docker compose run --rm migrate`, image in [infrastructure/migrate/](infrastructure/migrate/)) before the
 new version starts, and checked for drift with `pnpm db:check`; see ADR-027 for the expand/contract rules.

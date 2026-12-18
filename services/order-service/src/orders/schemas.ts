@@ -12,8 +12,11 @@ export const cancelSchema = z.object({ reason: z.string().trim().min(1).max(200)
 
 export const idParams = z.object({ id: z.uuid() }).strict();
 
-/** payment-service's report on POST /internal/orders/:id/payment (5.4). */
-export const paymentStatusSchema = z.object({ paymentId: z.uuid(), status: z.enum(["PENDING", "SUCCEEDED", "FAILED"]) }).strict();
+/** Where a payment stands, as payment-service announces it (5.4 over HTTP, events since 6.3). */
+export interface PaymentStatusInput {
+  paymentId: string;
+  status: "PENDING" | "SUCCEEDED" | "FAILED";
+}
 
 export const listQuery = z
   .object({
@@ -44,4 +47,3 @@ export type QueueQuery = z.infer<typeof queueQuery>;
 export type DecisionInput = z.infer<typeof decisionSchema>;
 export type CancelInput = z.infer<typeof cancelSchema>;
 export type ListQuery = z.infer<typeof listQuery>;
-export type PaymentStatusInput = z.infer<typeof paymentStatusSchema>;

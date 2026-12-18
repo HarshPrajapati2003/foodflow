@@ -1,6 +1,6 @@
 # 02 – Service Communication (sync vs async)
 
-Solid = HTTP (question). Dashed = Kafka event (fact).
+Solid = HTTP (question). Dashed = Kafka event (fact). Built so far (6.3): the Order ↔ Payment edges; the rest is target.
 
 ```mermaid
 flowchart LR
@@ -28,9 +28,9 @@ flowchart LR
   ORDER -->|validate prices| MENU
   ORDER -->|snapshot and clear| CART
 
-  ORDER -.->|order.created| PAY
-  ORDER -.->|order.cancelled| PAY
-  PAY -.->|payment.succeeded / failed| ORDER
+  ORDER -.->|order.created → projection| PAY
+  ORDER -.->|order.rejected / cancelled + paymentId → refund| PAY
+  PAY -.->|payment.initiated / succeeded / failed / refunded| ORDER
   PAY -.->|payment.succeeded| REST
   PAY -.->|payment.*| NOTIF
 

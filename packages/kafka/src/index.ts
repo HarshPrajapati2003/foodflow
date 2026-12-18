@@ -1,5 +1,5 @@
 export { createKafka, type Kafka, type KafkaConnectionOptions } from "./client.js";
-export { EventProducer, type EventProducerOptions, type PublishReceipt } from "./producer.js";
+export { EventProducer, PublishTimeoutError, type EventProducerOptions, type EventPublisher, type PublishReceipt } from "./producer.js";
 export {
   EventConsumer,
   type ConsumeContext,

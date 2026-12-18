@@ -155,9 +155,9 @@ export class OrderRepository {
    * in REFUNDED, so the set drains itself. Oldest first, on the same
    * (status, updated_at) index as the acceptance sweep.
    */
-  findRefundOwed(limit = 100): Promise<Array<Pick<Order, "id" | "status" | "paymentId" | "version" | "updatedAt">>> {
+  findRefundOwed(olderThan: Date, limit = 100): Promise<Array<Pick<Order, "id" | "status" | "paymentId" | "version" | "updatedAt">>> {
     return this.db.order.findMany({
-      where: { status: { in: ["REFUND_PENDING", "REJECTED", "CANCELLED"] }, paymentId: { not: null } },
+      where: { status: { in: ["REFUND_PENDING", "REJECTED", "CANCELLED"] }, paymentId: { not: null }, updatedAt: { lt: olderThan } },
       orderBy: { updatedAt: "asc" },
       take: limit,
       select: { id: true, status: true, paymentId: true, version: true, updatedAt: true },

@@ -1363,4 +1363,67 @@ worth knowing: a brand-new consumer group waits for the broker's initial rebalan
 before it is assigned partitions, and a group that is told `fromBeginning: false` sees only what is
 published after that assignment, so the test sleeps past the delay before publishing.
 
+## Phase 6.3: The saga over events
+
+### Choreography: nobody is in charge, everybody is responsible
+The synchronous saga had order-service calling payment-service and payment-service calling order-service.
+Now each service publishes facts about its own rows and reacts to facts about the other's. There is no
+coordinator; the sequence emerges: order.created makes payment possible, payment.succeeded makes PAID,
+order.rejected makes a refund, payment.refunded makes REFUNDED. The trade: no single place shows "where the
+saga is" (the order's history comes close), in exchange for no single place that can be down.
+
+### A projection replaces a question
+payment-service used to ask order-service "how much, for whom, in what state?" on every payment. Now it
+keeps its own copy, `order_charges`, built from order events, and asks nobody. This is the CQRS idea in its
+smallest form: a read model fed by events, owned by the reader. The copy is eventually consistent, and the
+code says so out loud: an order placed a moment ago can answer 409 ORDER_NOT_READY, and the payment row is
+consulted before the projection's status because the row is the truth about money.
+
+### Publish after commit, and the gap that leaves
+A fact about a row must leave after the row is committed: an event about something that then rolled back
+cannot be taken back. But "after commit" means a crash or a dead broker between the two leaves a committed
+row the world never hears of. order-service logs that at error and the request still succeeds, because the
+order IS placed. The 6.3 drill shows the consequence: stop the broker, place an order, restart order-service while the broker
+is still down, and payments will never know the order. (Without the restart, kafkajs's still-pending send
+lands once the broker returns: a short outage delays the fact, only a crash loses it. Both are the same
+problem; the crash just makes it visible.) Money-carrying facts are covered by sweeps (refund requests and payment outcomes are
+republished); order.created is not, on purpose, so the outbox in 6.5 has a problem to solve that you have seen.
+
+### Intent, fact, outcome
+The refund is three writes in two services: order-service writes REFUND_PENDING (intent) and publishes
+order.rejected with the payment id (fact); payment-service refunds and publishes payment.refunded; order-
+service writes REFUNDED (outcome). Each step is safe to repeat: the fact is republished by the sweep until
+the outcome arrives, payment-service refunds by state (twice is once), and the outcome handler finds
+REFUNDED and does nothing. Compare 5.6, where the same three steps were one HTTP call inside the reject
+request: the owner's response now says REFUND_PENDING and the customer sees REFUNDED a moment later.
+
+### "No" versus "not yet" in a handler
+A handler that throws gets the event again. That is right for "not yet" (database down, PSP silent, broker
+unreachable) and wrong for "no" (a second payment id for an order, an outcome for an order that has moved
+on, a refund for a payment that does not exist): redelivering a "no" produces the same "no" forever and
+blocks the partition. So the services' handlers absorb contract-level conflicts with an error log and
+return, and throw only for infrastructure. Two conflicts are neither: money that succeeded for a cancelled
+order is late, not wrong, and opens a refund; a charge that failed for an order waiting on a refund closes
+it with "nothing to refund".
+
+### The event waits in the log
+In 5.6, with payment-service down, the refund request lived in order-service's sweep and was retried every
+15 s. In 6.3 the request is a record on foodflow.orders: payment-service's group shows lag with no members,
+and when the container comes back it reads the record and refunds. Nothing had to retry; the log held it.
+That is the practical difference between a queue of calls and a log of facts.
+
+### What got slower, what got faster
+Faster: reject answers without touching a PSP; checkout no longer depends on payment-service being up;
+pay no longer depends on order-service being up. Slower: the order learns PAID a few milliseconds after
+the customer does, and a request that publishes while the broker is down waits for the producer's
+deadline (10 s) before giving up; without that deadline kafkajs would keep reconnecting for about a minute,
+the gateway would answer 504 at 30 s, and the customer would see a failure for an order that exists. The second one is the cost of publishing on the request
+path, and the outbox moves it off.
+
+### Testing without a broker
+Both services' tests feed events straight to the consumer's handler (`applyOrderEvent`,
+`applyPaymentEvent`) and record what the service publishes in an in-memory bus. The real broker is tested
+once, in @foodflow/kafka. The services' tests assert the facts, not the transport: "reject publishes
+order.rejected with the payment id", "a redelivered outcome publishes nothing more".
+
 *(entries continue as we build)*

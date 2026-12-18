@@ -1,9 +1,14 @@
 import { AppError, type CallContext, ConflictError, NotFoundError } from "@foodflow/common";
+import { createEvent, type EventActor, type EventData, type FoodFlowEvent } from "@foodflow/event-contracts";
+import type { EventPublisher } from "@foodflow/kafka";
 import type { Logger } from "@foodflow/logger";
-import type { AddressClient, CartClient, CartLine, ItemClient, PaymentClient, RestaurantClient } from "../dependencies/clients.js";
+import type { AddressClient, CartClient, CartLine, ItemClient, RestaurantClient } from "../dependencies/clients.js";
 import type { IdempotentCompletion, OrderRecord, OrderRepository, OrderSummary, Page, Viewer } from "./order-repository.js";
 import type { OrderStatus } from "../generated/prisma/client.js";
-import type { CancelInput, CreateOrderInput, DecisionInput, ListQuery, PaymentStatusInput, QueueQuery } from "./schemas.js";
+import type { CancelInput, CreateOrderInput, DecisionInput, ListQuery, QueueQuery } from "./schemas.js";
+import type { PaymentStatusInput as PaymentStatusBase } from "./schemas.js";
+
+export type PaymentStatusInput = PaymentStatusBase & { failureCode?: string };
 import { canTransition } from "./transitions.js";
 
 export interface OrderDeps {
@@ -12,13 +17,14 @@ export interface OrderDeps {
   addresses: AddressClient;
   restaurants: RestaurantClient;
   items: ItemClient;
-  /** The compensation's one question (5.6): can the money go back? */
-  payments: PaymentClient;
+  /** Where order facts go (6.3). Tests pass a recorder; server.ts the Kafka producer. */
+  events: EventPublisher;
 }
 /** @deprecated name kept for readers of 5.1's notes; it is OrderDeps now. */
 export type CheckoutDeps = OrderDeps;
 
 const SYSTEM = { id: null, role: "SYSTEM" } as const;
+const SOURCE = "order-service";
 
 /**
  * Checkout, step by step. The cart is a HINT (what the customer saw); the
@@ -77,6 +83,26 @@ export class OrderService {
     } catch (err) {
       this.logger.warn({ err, orderId: order.id, customerId: customer.id, requestId: ctx.requestId }, "order placed but cart not cleared");
     }
+    // The fact leaves AFTER the commit (6.3): an event about an order that
+    // then rolled back would be a lie nobody can take back. The gap this
+    // leaves (committed, then the publish fails: the order exists and
+    // payment-service never hears of it) is real, logged at error, and is
+    // what the outbox in 6.5 closes.
+    await this.announce(
+      createEvent("order.created", {
+        source: SOURCE,
+        correlationId: ctx.requestId,
+        data: {
+          ...this.ref(order),
+          currency: order.currency,
+          subtotalMinor: order.subtotalMinor,
+          deliveryFeeMinor: order.deliveryFeeMinor,
+          totalMinor: order.totalMinor,
+          items: order.items.map(({ itemId, name, priceMinor, quantity, lineTotalMinor }) => ({ itemId, name, priceMinor, quantity, lineTotalMinor })),
+        },
+      }),
+      ctx,
+    );
     return order;
   }
 
@@ -147,11 +173,16 @@ export class OrderService {
     }
     const reason = input.reason ?? (to === "ACCEPTED" ? "accepted by restaurant" : "rejected by restaurant");
     const decided = await this.orders.transition(id, { status: order.status, version: order.version }, to, { id: owner.id, role: owner.role }, reason);
-    // A rejected PAID order is owed its money back (5.6). Tried now, so the
-    // customer sees REFUNDED in the same response when everything is up;
-    // finished by the sweep when it is not. The rejection itself is already
-    // committed either way: the owner's decision never waits on a PSP.
-    return to === "REJECTED" ? this.compensateQuietly(id, ctx) : decided;
+    if (to === "ACCEPTED") {
+      await this.announce(createEvent("order.accepted", { source: SOURCE, correlationId: ctx.requestId, data: { ...this.ref(decided), actor: owner.role } }), ctx);
+      return decided;
+    }
+    // A rejected PAID order is owed its money back (5.6). The intent is
+    // written now and the fact published now; the refund itself happens in
+    // payment-service when it hears the fact, and the order moves on to
+    // REFUNDED when payment.refunded comes back (6.3). The owner's decision
+    // is already committed either way: it never waits on a PSP or a broker.
+    return this.compensateQuietly(id, ctx);
   }
 
   /**
@@ -180,7 +211,7 @@ export class OrderService {
     return rejected;
   }
 
-  /** For internal callers: no ownership filter, they are services, not users. */
+  /** For event handlers and sweeps: no ownership filter, they are services, not users. */
   async getInternal(id: string): Promise<OrderRecord> {
     const order = await this.orders.findById(id);
     if (!order) throw new NotFoundError("Order", id);
@@ -188,11 +219,11 @@ export class OrderService {
   }
 
   /**
-   * payment-service reports where the money stands (5.4). The actor is SYSTEM:
-   * a service reacting to a PSP, not a user. The report is IDEMPOTENT BY STATE:
-   * the same report twice yields the same answer and no second write, so the
-   * caller may repeat a timed-out call blindly. Phase 6 turns these calls into
-   * events, which arrive at least once; this handler already copes.
+   * payment-service reports where the money stands (5.4; by event since 6.3,
+   * see recordPayment). The actor is SYSTEM: a service reacting to a PSP, not
+   * a user. The report is IDEMPOTENT BY STATE: the same report twice yields
+   * the same answer and no second write, which is exactly what at-least-once
+   * delivery needs.
    *
    *   PENDING    CREATED -> PAYMENT_PENDING, and the payment id is attached
    *   SUCCEEDED  PAYMENT_PENDING -> PAID
@@ -240,63 +271,63 @@ export class OrderService {
     if (!canTransition(order.status, "CANCELLED", viewer.role)) {
       throw new ConflictError("INVALID_STATUS_TRANSITION", `An order in state ${order.status} cannot be cancelled`, { from: order.status, to: "CANCELLED" });
     }
-    const cancelled = await this.orders.transition(id, { status: order.status, version: order.version }, "CANCELLED", { id: viewer.id, role: viewer.role }, input.reason ?? "cancelled by customer");
+    const reason = input.reason ?? "cancelled by customer";
+    const cancelled = await this.orders.transition(id, { status: order.status, version: order.version }, "CANCELLED", { id: viewer.id, role: viewer.role }, reason);
     // A payment attached means money may have been taken (PAID, ACCEPTED) or
     // may be about to be (PAYMENT_PENDING: the PSP is deciding right now).
     // Either way the refund question is open, and only payment-service can
-    // close it (5.6). No payment attached: nothing to give back.
-    return cancelled.paymentId === null ? cancelled : this.compensateQuietly(id, ctx);
+    // close it (5.6). No payment attached: nothing to give back, but the fact
+    // still goes out so payment-service stops accepting a payment for it.
+    if (cancelled.paymentId !== null) return this.compensateQuietly(id, ctx);
+    await this.announce(
+      createEvent("order.cancelled", { source: SOURCE, correlationId: ctx.requestId, data: { ...this.ref(cancelled), paymentId: null, actor: viewer.role, reason } }),
+      ctx,
+    );
+    return cancelled;
   }
 
   /**
-   * The saga's compensation (5.6). An order that will not be fulfilled
-   * (REJECTED by the restaurant or the timeout, CANCELLED by the customer)
-   * after money was attached gets it back. Two writes, deliberately:
+   * The saga's compensation (5.6, by event since 6.3). An order that will not
+   * be fulfilled (REJECTED by the restaurant or the timeout, CANCELLED by the
+   * customer) after money was attached gets it back. Three steps, in three
+   * places:
    *
-   *   1. REJECTED|CANCELLED -> REFUND_PENDING   the INTENT, recorded first, locally
-   *   2. ask payment-service                     the ACTION, over the network
-   *   3. REFUND_PENDING -> REFUNDED              the OUTCOME, recorded last
+   *   1. REJECTED|CANCELLED -> REFUND_PENDING   the INTENT, written here first, locally
+   *   2. publish order.rejected / order.cancelled   the FACT, with the payment id: payment-service refunds on hearing it
+   *   3. REFUND_PENDING -> REFUNDED              the OUTCOME, written by recordRefund when payment.refunded arrives
    *
-   * If step 2 fails, or 3 never runs (crash), the order sits in
-   * REFUND_PENDING and the sweep retries from there: nothing is lost because
-   * the debt was written down before anyone tried to pay it. Step 2 is safe
-   * to repeat: payment-service refunds by state and keys the PSP call on the
-   * payment id. A refund is a FORWARD action with its own history row, not
-   * an undo: the charge, the rejection and the refund are all still there.
+   * If step 2 fails (broker down), or payment-service never answers, the
+   * order sits in REFUND_PENDING and the sweep publishes the fact again:
+   * nothing is lost because the debt was written down before anyone was
+   * asked to pay it. Repeating step 2 is safe: payment-service refunds by
+   * state and keys the PSP call on the payment id. A refund is a FORWARD
+   * action with its own history row, not an undo.
    *
-   * Idempotent by state, like applyPaymentStatus: calling it on an order that
-   * owes nothing, or is already REFUNDED, changes nothing and answers the
-   * order. A lost compare-and-set means another caller (the sweep, a retry)
-   * is doing the same work; re-read and hand back whatever they produced.
+   * `attach` is for money that arrived AFTER the cancel (payment.succeeded on
+   * a CANCELLED order whose payment id was never attached): the intent write
+   * attaches it, so the fact can name it.
    */
-  async compensate(id: string, ctx: CallContext): Promise<OrderRecord> {
+  async compensate(id: string, ctx: CallContext, attach?: string): Promise<OrderRecord> {
     let order = await this.getInternal(id);
-    if ((order.status === "REJECTED" || order.status === "CANCELLED") && order.paymentId !== null) {
+    const paymentId = order.paymentId ?? attach ?? null;
+    if ((order.status === "REJECTED" || order.status === "CANCELLED") && paymentId !== null) {
       try {
-        order = await this.orders.transition(id, { status: order.status, version: order.version }, "REFUND_PENDING", SYSTEM, "refund owed: money was taken for an order that will not be fulfilled");
+        order = await this.orders.transition(
+          id,
+          { status: order.status, version: order.version },
+          "REFUND_PENDING",
+          SYSTEM,
+          "refund owed: money was taken for an order that will not be fulfilled",
+          order.paymentId === null ? { paymentId } : {},
+        );
       } catch (err) {
         if (!(err instanceof ConflictError && err.code === "ORDER_MODIFIED")) throw err;
         return this.getInternal(id);
       }
     }
     if (order.status !== "REFUND_PENDING" || order.paymentId === null) return order;
-
-    const payment = await this.deps.payments.refund(order.paymentId, ctx);
-    if (payment === null) {
-      this.logger.info({ orderId: id, paymentId: order.paymentId, requestId: ctx.requestId }, "refund not possible yet: the payment is unsettled; the sweep asks again");
-      return order;
-    }
-    const reason = payment.status === "REFUNDED"
-      ? `refunded ${payment.amountMinor} ${payment.currency} (${payment.refundRef})`
-      : "nothing to refund: the charge never succeeded";
-    try {
-      const refunded = await this.orders.transition(id, { status: "REFUND_PENDING", version: order.version }, "REFUNDED", SYSTEM, reason);
-      this.logger.info({ orderId: id, paymentId: order.paymentId, paymentStatus: payment.status, refundRef: payment.refundRef, requestId: ctx.requestId }, "order refunded");
-      return refunded;
-    } catch (err) {
-      if (!(err instanceof ConflictError && err.code === "ORDER_MODIFIED")) throw err;
-      return this.getInternal(id);
-    }
+    await this.announce(this.refundRequest(order, ctx), ctx);
+    return order;
   }
 
   /** compensate() for callers that must answer now: a failure is deferred to the sweep, never surfaced to the owner or customer. */
@@ -310,29 +341,172 @@ export class OrderService {
   }
 
   /**
-   * The refund sweep (5.6): every order still owed money gets compensate()
-   * again. This is the saga's conscience: the inline attempt is the fast
-   * path, this loop is the guarantee. It also heals what 5.4 could only log
-   * ("REFUND REQUIRED"): money that arrived after a cancel sits on a
-   * CANCELLED order with a payment attached, and that is exactly what
-   * findRefundOwed selects. Returns how many finished and how many still wait.
+   * The fact that asks for the refund: the rejection or the cancellation,
+   * republished with the payment id. Which one, who did it and why come from
+   * the history, so the sweep publishes the same fact the request did.
    */
-  async settleRefunds(limit = 100): Promise<{ refunded: number; pending: number }> {
-    const owed = await this.orders.findRefundOwed(limit);
-    let refunded = 0;
-    let pending = 0;
+  private refundRequest(order: OrderRecord, ctx: CallContext): FoodFlowEvent {
+    const origin = [...order.history].reverse().find((h) => h.to === "REJECTED" || h.to === "CANCELLED");
+    const type = origin?.to === "CANCELLED" ? "order.cancelled" : "order.rejected";
+    const data: EventData<"order.rejected"> = {
+      ...this.ref(order),
+      paymentId: order.paymentId,
+      actor: (origin?.actorRole as EventActor | undefined) ?? "SYSTEM",
+      reason: origin?.reason ?? (type === "order.cancelled" ? "cancelled" : "rejected"),
+    };
+    return createEvent(type, { source: SOURCE, correlationId: ctx.requestId, data });
+  }
+
+  /**
+   * payment.initiated / payment.succeeded / payment.failed heard (6.3). Wraps
+   * applyPaymentStatus with what an event handler needs that an HTTP caller
+   * did not: a contract-level "no" is FINAL and must not be retried, so it is
+   * logged and absorbed here instead of thrown; only infrastructure errors
+   * propagate (and cause a redelivery). Two cases are not "no" but "late":
+   * money that succeeded for an order already cancelled opens a refund, and
+   * a charge that failed for an order waiting on a refund closes it.
+   * Returns null when the order does not exist (payment-service's data error).
+   */
+  async recordPayment(orderId: string, input: PaymentStatusInput, ctx: CallContext): Promise<OrderRecord | null> {
+    let order = await this.orders.findById(orderId);
+    if (!order) {
+      this.logger.error({ orderId, paymentId: input.paymentId, report: input.status, requestId: ctx.requestId }, "payment reported for an order that does not exist");
+      return null;
+    }
+    try {
+      // An outcome for an order that never went PAYMENT_PENDING: the initiated
+      // event was not heard (lost publish). Attach first, then apply.
+      if (order.status === "CREATED" && input.status !== "PENDING") order = await this.applyPaymentStatus(orderId, { paymentId: input.paymentId, status: "PENDING" });
+      const after = await this.applyPaymentStatus(orderId, input);
+      if (after.status === "PAID" && order.status !== "PAID") {
+        await this.announce(
+          createEvent("order.paid", { source: SOURCE, correlationId: ctx.requestId, data: { ...this.ref(after), paymentId: input.paymentId, totalMinor: after.totalMinor, currency: after.currency } }),
+          ctx,
+        );
+      } else if (after.status === "PAYMENT_FAILED" && order.status !== "PAYMENT_FAILED") {
+        await this.announce(
+          createEvent("order.payment_failed", { source: SOURCE, correlationId: ctx.requestId, data: { ...this.ref(after), paymentId: input.paymentId, failureCode: input.failureCode ?? "unknown" } }),
+          ctx,
+        );
+      }
+      return after;
+    } catch (err) {
+      if (!(err instanceof ConflictError)) throw err;
+      const log = this.logger.child({ orderId, paymentId: input.paymentId, report: input.status, status: order.status, requestId: ctx.requestId });
+      if (err.code === "PAYMENT_MISMATCH") {
+        log.error({ attached: order.paymentId }, "payment reported for an order that has another payment attached; dropped");
+        return order;
+      }
+      if (err.code !== "INVALID_STATUS_TRANSITION") throw err; // ORDER_MODIFIED after three rounds: let the redelivery try again
+      if (input.status === "SUCCEEDED" && (order.status === "CANCELLED" || order.status === "REJECTED" || order.status === "REFUND_PENDING")) {
+        log.warn("money arrived for an order that will not be fulfilled: refund owed");
+        return this.compensate(orderId, ctx, input.paymentId);
+      }
+      if (input.status === "FAILED" && order.status === "REFUND_PENDING" && order.paymentId === input.paymentId) {
+        return this.closeRefund(order, { paymentId: input.paymentId, amountMinor: 0, currency: order.currency, refundRef: null }, ctx);
+      }
+      log.info("late payment report absorbed: the order has moved on");
+      return order;
+    }
+  }
+
+  /**
+   * payment.refunded heard (6.3): the OUTCOME of the compensation. Idempotent
+   * by state: a second delivery finds REFUNDED and does nothing. An order
+   * still REJECTED/CANCELLED (the intent was never written: a crash between
+   * the two writes) gets the intent first, so the history reads the same as
+   * every other refund.
+   */
+  async recordRefund(orderId: string, refund: RefundOutcome, ctx: CallContext): Promise<OrderRecord | null> {
+    let order = await this.orders.findById(orderId);
+    if (!order) {
+      this.logger.error({ orderId, paymentId: refund.paymentId, requestId: ctx.requestId }, "refund reported for an order that does not exist");
+      return null;
+    }
+    if (order.paymentId !== null && order.paymentId !== refund.paymentId) {
+      this.logger.error({ orderId, paymentId: refund.paymentId, attached: order.paymentId, requestId: ctx.requestId }, "refund reported for a payment this order does not have; dropped");
+      return order;
+    }
+    if (order.status === "REJECTED" || order.status === "CANCELLED") {
+      order = await this.orders.transition(orderId, { status: order.status, version: order.version }, "REFUND_PENDING", SYSTEM, "refund owed: money was taken for an order that will not be fulfilled", order.paymentId === null ? { paymentId: refund.paymentId } : {});
+    }
+    if (order.status !== "REFUND_PENDING") {
+      if (order.status !== "REFUNDED") this.logger.warn({ orderId, status: order.status, requestId: ctx.requestId }, "refund reported for an order that was not waiting for one");
+      return order;
+    }
+    return this.closeRefund(order, refund, ctx);
+  }
+
+  private async closeRefund(order: OrderRecord, refund: RefundOutcome, ctx: CallContext): Promise<OrderRecord> {
+    const reason = refund.refundRef === null ? "nothing to refund: the charge never succeeded" : `refunded ${refund.amountMinor} ${refund.currency} (${refund.refundRef})`;
+    let refunded: OrderRecord;
+    try {
+      refunded = await this.orders.transition(order.id, { status: "REFUND_PENDING", version: order.version }, "REFUNDED", SYSTEM, reason);
+    } catch (err) {
+      if (!(err instanceof ConflictError && err.code === "ORDER_MODIFIED")) throw err;
+      return this.getInternal(order.id);
+    }
+    this.logger.info({ orderId: order.id, paymentId: refund.paymentId, refundRef: refund.refundRef, amountMinor: refund.amountMinor, requestId: ctx.requestId }, "order refunded");
+    await this.announce(
+      createEvent("order.refunded", { source: SOURCE, correlationId: ctx.requestId, data: { ...this.ref(refunded), paymentId: refund.paymentId, amountMinor: refund.amountMinor, currency: refund.currency, refundRef: refund.refundRef } }),
+      ctx,
+    );
+    return refunded;
+  }
+
+  /**
+   * The refund sweep (5.6, by event since 6.3): every order still owed money,
+   * and not touched in the last `olderThanMs`, has its request published
+   * again. The inline publish is the fast path, this loop is the guarantee:
+   * it covers a broker that was down, a payment-service that was down or
+   * found the charge unsettled, and a crash between the two writes (the
+   * intent itself not recorded: that row is REJECTED/CANCELLED with a
+   * payment, and compensate writes the intent first). Returns how many were
+   * re-asked and how many could not be.
+   */
+  async settleRefunds(olderThanMs = 5_000, limit = 100): Promise<{ requested: number; failed: number }> {
+    const owed = await this.orders.findRefundOwed(new Date(Date.now() - olderThanMs), limit);
+    let requested = 0;
+    let failed = 0;
     for (const o of owed) {
       try {
-        const after = await this.compensate(o.id, { requestId: `refund-sweep:${o.id}` });
-        if (after.status === "REFUNDED") refunded += 1;
-        else pending += 1;
+        await this.compensate(o.id, { requestId: `refund-sweep:${o.id}` });
+        requested += 1;
       } catch (err) {
-        pending += 1;
-        this.logger.warn({ err, orderId: o.id, paymentId: o.paymentId, since: o.updatedAt }, "refund sweep: compensation failed, retried next round");
+        failed += 1;
+        this.logger.warn({ err, orderId: o.id, paymentId: o.paymentId, since: o.updatedAt }, "refund sweep: could not re-ask, retried next round");
       }
     }
-    return { refunded, pending };
+    return { requested, failed };
   }
+
+  private ref(order: OrderRecord) {
+    return { orderId: order.id, customerId: order.customerId, restaurantId: order.restaurantId };
+  }
+
+  /**
+   * Publish a fact about a committed order. Never throws: the order is
+   * already true, and failing the request now would tell the customer the
+   * opposite. A fact that could not leave is logged at error; the sweeps
+   * republish the ones that carry money, and the outbox (6.5) will carry all.
+   */
+  private async announce(event: FoodFlowEvent, ctx: CallContext): Promise<boolean> {
+    try {
+      await this.deps.events.publish(event);
+      return true;
+    } catch (err) {
+      this.logger.error({ err, eventId: event.id, type: event.type, orderId: event.key, requestId: ctx.requestId }, "event not published: the order is committed, the world does not know");
+      return false;
+    }
+  }
+}
+
+/** payment.refunded's content, or "nothing to refund" (amount 0, no reference). */
+export interface RefundOutcome {
+  paymentId: string;
+  amountMinor: number;
+  currency: string;
+  refundRef: string | null;
 }
 
 const PAYMENT_TARGET: Record<PaymentStatusInput["status"], OrderStatus> = { PENDING: "PAYMENT_PENDING", SUCCEEDED: "PAID", FAILED: "PAYMENT_FAILED" };
