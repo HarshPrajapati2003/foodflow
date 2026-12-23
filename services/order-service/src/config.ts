@@ -31,8 +31,8 @@ export const envSchema = baseEnvSchema.extend({
   ACCEPT_TIMEOUT_SECONDS: z.coerce.number().int().min(10).max(86_400).default(600),
   /** How often the acceptance sweep runs. */
   ACCEPT_SWEEP_INTERVAL_MS: z.coerce.number().int().min(1_000).max(3_600_000).default(15_000),
-  /** How often orders still owed a refund have their request published again (5.6; by event since 6.3). */
-  REFUND_SWEEP_INTERVAL_MS: z.coerce.number().int().min(1_000).max(3_600_000).default(15_000),
+  /** How long the outbox relay sleeps when the outbox is empty (6.5): the latency a fact gains on its way out. */
+  OUTBOX_POLL_INTERVAL_MS: z.coerce.number().int().min(50).max(60_000).default(500),
 });
 
 export type Env = z.infer<typeof envSchema>;

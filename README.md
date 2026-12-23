@@ -151,11 +151,11 @@ Compensation (Phase 5.6) closes those three: payment-service refunds through the
 (`POST /internal/payments/:id/refund`, idempotent by state, PSP key `refund:<paymentId>`, status `REFUNDED`
 with the refund reference), and order-service moves a rejected or cancelled-after-payment order through
 `REFUND_PENDING` (the intent, written first) to `REFUNDED` (the outcome, with the amount and reference in its
-history). Reject, cancel and the acceptance sweep try it inline and never fail because of it; a refund sweep
-(`REFUND_SWEEP_INTERVAL_MS`) retries every order still owed money until it is done. Try: reject a paid order
+history). Reject, cancel and the acceptance sweep write the intent and the request together (one transaction
+since 6.5; a refund sweep retried the request until then). Try: reject a paid order
 and read it back (REFUNDED in the same response); pay with `pm_card_ok_refund_flaky` and reject (the PSP ignores the
 first refund attempt, payment-service answers 503, the keyed retry inside the same request gets the second: see both
-logs); `docker compose stop payment-service`, reject (REFUND_PENDING), `start`, watch the sweep finish it.
+logs); `docker compose stop payment-service`, reject (REFUND_PENDING), `start`, watch the refund land.
 
 Phase 6 turns those calls into events. 6.1 is the hands-on: FoodFlow's topics are code
 ([infrastructure/kafka/topics.sh](infrastructure/kafka/topics.sh), run with `pnpm kafka:topics`, idempotent, one topic
@@ -182,7 +182,8 @@ paid order, watch the group `payment-service.orders` show lag in Kafka UI, `star
 sweep; then `docker compose stop kafka`, place an order (201 after the 10 s publish deadline, "event not published" at error),
 try to pay (ORDER_NOT_READY), `restart order-service` while the broker is still down, then `start kafka`: the order
 can never be paid, because the fact died with the process. (Bring the broker back WITHOUT the restart and the
-pending publish lands late instead.) That lost `order.created` is the gap the outbox closes in 6.5. ADR-036 has the choices.
+pending publish lands late instead.) That lost `order.created` was the gap the outbox closes in 6.5 (the drill above
+now ends with the order payable). ADR-036 has the choices.
 6.4 is about the lanes: every event about one order is keyed by its orderId, every topic has the same partition
 count (`TOPIC_PARTITIONS` in event-contracts, matched by topics.sh), so one order sits on the same partition index of
 `foodflow.orders` and `foodflow.payments` and one consumer sees its whole story in order; `partitionFor(orderId)`
@@ -193,6 +194,19 @@ side by side (`concurrency`), and warns when a record's Kafka key is not the eve
 `docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server kafka:9092 --describe --group payment-service.orders`
 (2 members, partitions 2+1), `docker kill foodflow-payment-service-2` while placing orders, describe again after ~15 s
 (the survivor owns 0,1,2, the orders are PAID late, not lost), then scale back to 1. ADR-037 has the choices.
+6.5 is the transactional outbox: every event a transaction produces is a row in that service's `outbox` table,
+inserted in the same transaction as the order or payment it describes, and the `OutboxRelay` (in `@foodflow/kafka`)
+publishes those rows oldest first, one relay tick at a time per database (a transaction-scoped Postgres advisory
+lock: two instances take turns, a colliding tick skips, a dead instance's lock dies with it), stopping at the first
+failure so one order's facts never overtake each other. Requests no longer touch the broker (checkout with Kafka down answers at once),
+both sweeps and the "notified" column are gone, and reject/cancel with money attached is one transaction with
+two history rows and the refund request. Try: `docker compose stop kafka`, place an order, read
+`docker compose exec postgres psql -U postgres -d order_db -c "select type, key, published_at from outbox order by id desc limit 3"`
+(published_at NULL), `docker compose restart order-service`, `start kafka`: the row is published and the order is payable;
+`docker compose up -d --scale order-service=2 --no-recreate order-service`, place orders and see both instances log "outbox
+relay active" while every order still flows in order. ADR-038 has the choices. The same drill showed that kafkajs
+abandons a consumer after some broker restarts ("Failed to find group coordinator", restart=false); `EventConsumer`
+now restarts itself with backoff in that case, because a delivered fact is worth nothing to a service that stopped listening.
 Schema changes (Phase 4.6) are forward-only Prisma migrations committed next to the code, applied by a job
 (`docker compose run --rm migrate`, image in [infrastructure/migrate/](infrastructure/migrate/)) before the
 new version starts, and checked for drift with `pnpm db:check`; see ADR-027 for the expand/contract rules.

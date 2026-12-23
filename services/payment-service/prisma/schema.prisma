@@ -43,11 +43,11 @@ model Payment {
   // The PSP's id for the refund (5.6), and when it was recorded.
   refundRef       String?       @map("refund_ref") @db.VarChar(64)
   refundedAt      DateTime?     @map("refunded_at") @db.Timestamptz(3)
-  // When the outcome (payment.succeeded / payment.failed) was PUBLISHED (6.3;
-  // before that: when order-service acknowledged it over HTTP). NULL on a
-  // settled payment means the world does not know yet: the rows the outcome
-  // sweep republishes. The column keeps its name: renaming it is a migration
-  // with no behaviour to buy.
+  // DEPRECATED since 6.5 (no longer written): "the outcome was published" is
+  // now the outbox row's published_at. Kept one release so the previous
+  // version keeps running during a rollout (ADR-027 expand/contract); the
+  // next contract migration drops it. Earlier it recorded when the outcome
+  // was published (6.3) or acknowledged over HTTP (5.4).
   orderNotifiedAt DateTime?     @map("order_notified_at") @db.Timestamptz(3)
   // Optimistic lock (as on orders, 5.3): every write is a compare-and-set.
   version         Int           @default(0)
@@ -104,4 +104,26 @@ model OrderCharge {
   updatedAt    DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
 
   @@map("order_charges")
+}
+
+// The transactional outbox (6.5; ADR-011 planned it, ADR-038 builds it). Every
+// event a transaction produces is INSERTED here in that same transaction and
+// published afterwards by the relay (OutboxRelay in @foodflow/kafka), oldest
+// first, one relay per database at a time. Committed state and "the world
+// will hear about it" are one atomic fact: no sweep, no "publish after commit"
+// gap. published_at NULL = still owed; the (published_at, id) index serves the
+// relay's "unpublished, oldest first" read; published rows are pruned after a
+// day. payload is the whole envelope exactly as it is published.
+model OutboxEvent {
+  id          BigInt    @id @default(autoincrement())
+  eventId     String    @unique @map("event_id") @db.Uuid
+  type        String    @db.VarChar(64)
+  key         String    @db.VarChar(64)
+  topic       String    @db.VarChar(64)
+  payload     Json      @db.JsonB
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  publishedAt DateTime? @map("published_at") @db.Timestamptz(3)
+
+  @@index([publishedAt, id])
+  @@map("outbox")
 }

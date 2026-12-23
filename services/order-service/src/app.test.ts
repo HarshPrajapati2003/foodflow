@@ -4,8 +4,9 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createLogger } from "@foodflow/logger";
 import { fingerprint, ServiceUnavailableError } from "@foodflow/common";
 import { createEvent, type EventData, type EventType, type FoodFlowEvent } from "@foodflow/event-contracts";
-import type { EventPublisher, PublishReceipt } from "@foodflow/kafka";
+import { type EventPublisher, OutboxRelay, type PublishReceipt } from "@foodflow/kafka";
 import { createApp } from "./app.js";
+import { PrismaOutboxStore } from "./events/outbox.js";
 import { applyPaymentEvent } from "./events/payment-consumer.js";
 import { IdempotencyRepository } from "./idempotency/idempotency-repository.js";
 import { OrderRepository } from "./orders/order-repository.js";
@@ -13,9 +14,11 @@ import { OrderService } from "./orders/order-service.js";
 import { createDb } from "./db.js";
 import type { AddressClient, AddressSnapshot, CartClient, CartSnapshot, ItemClient, ItemSummary, RestaurantClient, RestaurantSummary } from "./dependencies/clients.js";
 
-// HTTP-level test: real app, real order_test_db, FAKES for the four upstreams and
-// for the event bus: payment events are fed straight to the consumer's handler,
-// what the service publishes is recorded in memory.
+// HTTP-level test: real app, real order_test_db (orders AND the outbox table),
+// FAKES for the four upstreams and for the broker: payment events are fed
+// straight to the consumer's handler, and what the service wrote to the outbox
+// is published by a real OutboxRelay into an in-memory recorder when a test
+// calls drained(). Nothing here talks to Kafka.
 const logger = createLogger({ serviceName: "order-service-test", pretty: false, level: "silent" });
 const db = createDb(process.env["DATABASE_URL"] ?? "");
 let app: ReturnType<typeof createApp>;
@@ -69,8 +72,16 @@ class FakeBus implements EventPublisher {
   }
 }
 const bus = new FakeBus();
-const clients = { cart, addresses, restaurants, items, events: bus };
+const clients = { cart, addresses, restaurants, items };
 const service = () => new OrderService(new OrderRepository(db), clients, { deliveryFeeMinor: 3000 }, logger);
+/** The real relay over the real outbox table, publishing into the recorder. Never started: tests tick it by hand. */
+const relay = new OutboxRelay({ store: new PrismaOutboxStore(db), publisher: bus, logger });
+/** One relay tick, then the recorder: "everything committed so far has been published" (unless the broker is down). */
+const drained = async () => {
+  await relay.runOnce();
+  return bus;
+};
+const unpublished = () => db.outboxEvent.count({ where: { publishedAt: null } });
 
 /** Feed a payment event to the consumer exactly as Kafka would. */
 const heard = <T extends EventType>(type: T, data: EventData<T>) => applyPaymentEvent(createEvent(type, { source: "payment-service", data }), { service: service(), logger });
@@ -94,6 +105,7 @@ beforeAll(() => {
 beforeEach(async () => {
   await db.order.deleteMany();
   await db.idempotencyKey.deleteMany();
+  await db.outboxEvent.deleteMany();
   fakes.cart = { snapshot: fullCart(), cleared: [], clearFails: false };
   fakes.itemsDown = false;
   bus.published = [];
@@ -124,18 +136,40 @@ describe("POST /orders (checkout)", () => {
     expect(fakes.cart.cleared).toEqual([alice]);
     expect(res.headers["cache-control"]).toBe("no-store");
     // The fact, after the commit: everything payment-service needs to charge, keyed by the order.
-    expect(bus.types()).toEqual(["order.created"]);
-    expect(bus.published[0]).toMatchObject({ key: order.id, source: "order-service" });
-    expect(bus.of("order.created")[0]).toMatchObject({ orderId: order.id, customerId: alice, restaurantId: r1, totalMinor: 28700, subtotalMinor: 25700, deliveryFeeMinor: 3000, currency: "INR" });
-    expect(bus.of("order.created")[0]?.items.map((i) => [i.name, i.quantity, i.lineTotalMinor])).toEqual([["Dal", 2, 19800], ["Rice", 1, 5900]]);
+    expect((await drained()).types()).toEqual(["order.created"]);
+    expect((await drained()).published[0]).toMatchObject({ key: order.id, source: "order-service" });
+    expect((await drained()).of("order.created")[0]).toMatchObject({ orderId: order.id, customerId: alice, restaurantId: r1, totalMinor: 28700, subtotalMinor: 25700, deliveryFeeMinor: 3000, currency: "INR" });
+    expect((await drained()).of("order.created")[0]?.items.map((i) => [i.name, i.quantity, i.lineTotalMinor])).toEqual([["Dal", 2, 19800], ["Rice", 1, 5900]]);
   });
 
-  it("a broker that is down does not fail checkout: the order is committed and the gap is logged (the outbox, 6.5, closes it)", async () => {
+  it("a broker that is down does not touch checkout: the order and its fact are committed together; the relay publishes the fact once the broker is back (6.5)", async () => {
     bus.down = true;
     const res = await request(app).post("/orders").set(idem()).set(as(alice)).send({ addressId: home });
     expect(res.status).toBe(201);
     expect(await db.order.count()).toBe(1);
-    expect(bus.published).toEqual([]);
+    expect((await drained()).published).toEqual([]); // the relay tried and failed; the row stays
+    expect(await unpublished()).toBe(1);
+    const row = await db.outboxEvent.findFirstOrThrow();
+    expect(row).toMatchObject({ type: "order.created", key: res.body.data.order.id, topic: "foodflow.orders", publishedAt: null });
+
+    bus.down = false;
+    expect((await drained()).types()).toEqual(["order.created"]);
+    expect(bus.published[0]?.id).toBe(row.eventId); // the id was fixed at write time: a republish is a duplicate, never a new event
+    expect(await unpublished()).toBe(0);
+  });
+
+  it("a checkout that rolls back leaves no fact behind: the outbox row is part of the transaction", async () => {
+    // Make the idempotency completion fail inside the transaction: a stale lease token.
+    const repo = new OrderRepository(db);
+    await expect(
+      repo.create(
+        { customerId: alice, restaurantId: r1, currency: "INR", subtotalMinor: 1, deliveryFeeMinor: 0, totalMinor: 1, addressSnapshot: address, items: [] },
+        { keyId: randomUUID(), leaseToken: randomUUID(), render: () => ({ status: 201, body: {} }) },
+        (o) => [createEvent("order.created", { source: "test", data: { orderId: o.id, customerId: alice, restaurantId: r1, currency: "INR", subtotalMinor: 1, deliveryFeeMinor: 0, totalMinor: 1, items: [] } })],
+      ),
+    ).rejects.toMatchObject({ code: "IDEMPOTENCY_LEASE_LOST" });
+    expect(await db.order.count()).toBe(0);
+    expect(await db.outboxEvent.count()).toBe(0);
   });
 
   it("refuses an empty cart, an unknown address and a restaurant that is not ACTIVE", async () => {
@@ -208,8 +242,8 @@ describe("GET /orders, GET /orders/:id, POST /orders/:id/cancel", () => {
     expect(res.status).toBe(200);
     expect(res.body.data.order.status).toBe("CANCELLED");
     expect(res.body.data.order.history.at(-1)).toMatchObject({ from: "CREATED", to: "CANCELLED", reason: "changed my mind", actorId: alice });
-    expect(bus.types()).toEqual(["order.created", "order.cancelled"]);
-    expect(bus.of("order.cancelled")[0]).toMatchObject({ orderId: id, paymentId: null, actor: "CUSTOMER", reason: "changed my mind" });
+    expect((await drained()).types()).toEqual(["order.created", "order.cancelled"]);
+    expect((await drained()).of("order.cancelled")[0]).toMatchObject({ orderId: id, paymentId: null, actor: "CUSTOMER", reason: "changed my mind" });
 
     const again = await request(app).post(`/orders/${id}/cancel`).set(as(alice)).send({});
     expect(again.status).toBe(409);
@@ -431,8 +465,8 @@ describe("payment events from payment-service (5.4 over HTTP, events since 6.3)"
       ["PAYMENT_PENDING", "PAID", "SYSTEM", null, "payment succeeded"],
     ]);
     expect((await request(app).get(`/orders/${id}`).set(as(alice))).headers["etag"]).toBe('"2"');
-    expect(bus.types()).toEqual(["order.created", "order.paid"]);
-    expect(bus.of("order.paid")[0]).toMatchObject({ orderId: id, paymentId: paymentOf(id), totalMinor: 28700, currency: "INR" });
+    expect((await drained()).types()).toEqual(["order.created", "order.paid"]);
+    expect((await drained()).of("order.paid")[0]).toMatchObject({ orderId: id, paymentId: paymentOf(id), totalMinor: 28700, currency: "INR" });
   });
 
   it("is idempotent by state: a redelivered event changes nothing and publishes nothing; FAILED is terminal", async () => {
@@ -448,8 +482,8 @@ describe("payment events from payment-service (5.4 over HTTP, events since 6.3)"
     const after = await read(id);
     expect(after.version).toBe(2);
     expect(after.history).toHaveLength(3);
-    expect(bus.types()).toEqual(["order.created", "order.payment_failed"]);
-    expect(bus.of("order.payment_failed")[0]).toMatchObject({ orderId: id, paymentId: paymentOf(id), failureCode: "insufficient_funds" });
+    expect((await drained()).types()).toEqual(["order.created", "order.payment_failed"]);
+    expect((await drained()).of("order.payment_failed")[0]).toMatchObject({ orderId: id, paymentId: paymentOf(id), failureCode: "insufficient_funds" });
   });
 
   it("a second payment id, a contradicting report and an unknown order are logged and dropped, never retried; a lost 'initiated' is healed", async () => {
@@ -477,23 +511,23 @@ describe("payment events from payment-service (5.4 over HTTP, events since 6.3)"
     const cancelled = await request(app).post(`/orders/${id}/cancel`).set(as(alice)).send({});
     expect(cancelled.status).toBe(200);
     expect(cancelled.body.data.order.status).toBe("REFUND_PENDING"); // the PSP may still take the money: the intent is written now
-    expect(bus.of("order.cancelled").at(-1)).toMatchObject({ orderId: id, paymentId: paymentOf(id), actor: "CUSTOMER" });
-    bus.published = [];
+    expect((await drained()).of("order.cancelled").at(-1)).toMatchObject({ orderId: id, paymentId: paymentOf(id), actor: "CUSTOMER" });
+    (await drained()).published = [];
 
     await heard("payment.succeeded", { ...paymentRef(id), providerRef: "ch_fake" }); // the money did arrive
     expect(await read(id)).toMatchObject({ status: "REFUND_PENDING", paymentId: paymentOf(id) });
-    expect(bus.types()).toEqual(["order.cancelled"]); // asked again, now that the charge has settled: payment-service refunds on hearing it
-    expect(bus.of("order.cancelled")[0]?.paymentId).toBe(paymentOf(id));
+    expect((await drained()).types()).toEqual(["order.cancelled"]); // asked again, now that the charge has settled: payment-service refunds on hearing it
+    expect((await drained()).of("order.cancelled")[0]?.paymentId).toBe(paymentOf(id));
 
     // The race where the id was never attached (cancel before initiated was heard): attached by the late success.
     const other = await place();
     await request(app).post(`/orders/${other}/cancel`).set(as(alice)).send({});
-    bus.published = [];
+    (await drained()).published = [];
     await heard("payment.succeeded", { ...paymentRef(other), providerRef: "ch_fake" });
     const after = await read(other);
     expect(after).toMatchObject({ status: "REFUND_PENDING", paymentId: paymentOf(other) });
     expect(after.history.at(-1)).toMatchObject({ from: "CANCELLED", to: "REFUND_PENDING", actorRole: "SYSTEM" });
-    expect(bus.of("order.cancelled")[0]).toMatchObject({ orderId: other, paymentId: paymentOf(other), actor: "CUSTOMER", reason: "cancelled by customer" });
+    expect((await drained()).of("order.cancelled")[0]).toMatchObject({ orderId: other, paymentId: paymentOf(other), actor: "CUSTOMER", reason: "cancelled by customer" });
   });
 });
 
@@ -548,7 +582,7 @@ describe("restaurant owner: queue, accept, reject, acceptance timeout (5.5)", ()
     expect(accepted.headers["etag"]).toBe('"3"');
     expect(accepted.body.data.order).toMatchObject({ status: "ACCEPTED", version: 3 });
     expect(accepted.body.data.order.history.at(-1)).toMatchObject({ from: "PAID", to: "ACCEPTED", actorId: bob, actorRole: "RESTAURANT_OWNER", reason: "accepted by restaurant" });
-    expect(bus.of("order.accepted")).toEqual([{ orderId: id, customerId: alice, restaurantId: r1, actor: "RESTAURANT_OWNER" }]);
+    expect((await drained()).of("order.accepted")).toEqual([{ orderId: id, customerId: alice, restaurantId: r1, actor: "RESTAURANT_OWNER" }]);
     const again = await request(app).post(`/orders/${id}/reject`).set(owner).send({ reason: "too late" });
     expect(again.status).toBe(409);
     expect(again.body.error).toMatchObject({ code: "INVALID_STATUS_TRANSITION", details: { from: "ACCEPTED", to: "REJECTED" } });
@@ -557,7 +591,7 @@ describe("restaurant owner: queue, accept, reject, acceptance timeout (5.5)", ()
     const rejected = await request(app).post(`/orders/${other}/reject`).set(owner).send({ reason: "out of paneer" });
     expect(rejected.body.data.order).toMatchObject({ status: "REFUND_PENDING" }); // the rejection, then the refund's intent (5.6); the outcome arrives by event
     expect(rejected.body.data.order.history.at(-2)).toMatchObject({ to: "REJECTED", actorId: bob, reason: "out of paneer" });
-    expect(bus.of("order.rejected")).toEqual([{ orderId: other, customerId: alice, restaurantId: r1, paymentId: paymentOf(other), actor: "RESTAURANT_OWNER", reason: "out of paneer" }]);
+    expect((await drained()).of("order.rejected")).toEqual([{ orderId: other, customerId: alice, restaurantId: r1, paymentId: paymentOf(other), actor: "RESTAURANT_OWNER", reason: "out of paneer" }]);
     const unpaid = await place();
     expect((await request(app).post(`/orders/${unpaid}/accept`).set(owner).send({})).body.error.details).toEqual({ from: "CREATED", to: "ACCEPTED" });
     expect((await request(app).post(`/orders/${other}/accept`).set(owner).send({ reason: "" })).status).toBe(400);
@@ -577,14 +611,14 @@ describe("restaurant owner: queue, accept, reject, acceptance timeout (5.5)", ()
     const after = (await request(app).get(`/orders/${forgotten}`).set(as(alice))).body.data.order;
     expect(after.status).toBe("REFUND_PENDING"); // rejected, and the refund asked for, in the same sweep (5.6)
     expect(after.history.at(-2)).toMatchObject({ from: "PAID", to: "REJECTED", actorRole: "SYSTEM", actorId: null, reason: "not accepted within the acceptance window" });
-    expect(bus.of("order.rejected")).toEqual([{ orderId: forgotten, customerId: alice, restaurantId: r1, paymentId: paymentOf(forgotten), actor: "SYSTEM", reason: "not accepted within the acceptance window" }]);
+    expect((await drained()).of("order.rejected")).toEqual([{ orderId: forgotten, customerId: alice, restaurantId: r1, paymentId: paymentOf(forgotten), actor: "SYSTEM", reason: "not accepted within the acceptance window" }]);
     expect((await request(app).get(`/orders/${fresh}`).set(as(alice))).body.data.order.status).toBe("PAID");
     expect((await request(app).get(`/orders/${acceptedLate}`).set(as(alice))).body.data.order.status).toBe("ACCEPTED");
     expect(await sweeper.rejectUnaccepted(new Date(Date.now() - 10 * 60_000))).toBe(0); // nothing left to reject
   });
 });
 
-describe("compensation: the refund after a reject or a cancel (5.6, by event since 6.3)", () => {
+describe("compensation: the refund after a reject or a cancel (5.6, by event since 6.3, atomic since 6.5)", () => {
   const owner = as(bob, "RESTAURANT_OWNER");
   const place = async () => (await request(app).post("/orders").set(idem()).set(as(alice)).send({ addressId: home })).body.data.order.id as string;
   const paid = async () => {
@@ -594,80 +628,90 @@ describe("compensation: the refund after a reject or a cancel (5.6, by event sin
   };
   const read = async (id: string) => (await request(app).get(`/orders/${id}`).set(as(alice))).body.data.order;
   const trail = (order: { history: Array<{ from: string | null; to: string; actorRole: string; reason: string }> }) => order.history.map((h) => `${h.to}:${h.actorRole}`);
-  const aged = (id: string) => db.order.update({ where: { id }, data: { updatedAt: new Date(Date.now() - 60_000) } });
 
-  it("reject: the intent is written and the fact published in the request; payment.refunded closes it as REFUNDED and order.refunded goes out", async () => {
+  it("reject: decision, intent and the fact are one transaction; payment.refunded closes it as REFUNDED and order.refunded goes out", async () => {
     const id = await paid();
-    bus.published = [];
+    (await drained()).published = [];
     const res = await request(app).post(`/orders/${id}/reject`).set(owner).send({ reason: "kitchen closed" });
     expect(res.status).toBe(200);
     expect(res.body.data.order).toMatchObject({ status: "REFUND_PENDING", version: 4 });
     expect(res.headers["etag"]).toBe('"4"');
     expect(trail(res.body.data.order)).toEqual(["CREATED:CUSTOMER", "PAYMENT_PENDING:SYSTEM", "PAID:SYSTEM", "REJECTED:RESTAURANT_OWNER", "REFUND_PENDING:SYSTEM"]);
-    expect(bus.types()).toEqual(["order.rejected"]);
+    expect(await unpublished()).toBe(1); // written with the decision, not yet out
+    expect((await drained()).types()).toEqual(["order.rejected"]);
     expect(bus.of("order.rejected")[0]).toMatchObject({ orderId: id, paymentId: paymentOf(id), actor: "RESTAURANT_OWNER", reason: "kitchen closed" });
 
     await refundedByEvent(id);
     const after = await read(id);
     expect(after).toMatchObject({ status: "REFUNDED", version: 5 });
     expect(after.history.at(-1).reason).toBe(`refunded 28700 INR (re_fake_${paymentOf(id).slice(-6)})`);
-    expect(bus.types()).toEqual(["order.rejected", "order.refunded"]);
+    expect((await drained()).types()).toEqual(["order.rejected", "order.refunded"]);
     expect(bus.of("order.refunded")[0]).toMatchObject({ orderId: id, paymentId: paymentOf(id), amountMinor: 28700, refundRef: `re_fake_${paymentOf(id).slice(-6)}` });
 
-    // Redelivered outcome: nothing changes, nothing more is published. Nothing left for the sweep either.
+    // Redelivered outcome: nothing changes, nothing more is written or published.
     await refundedByEvent(id);
     expect((await read(id)).version).toBe(5);
-    expect(bus.types()).toEqual(["order.rejected", "order.refunded"]);
-    await aged(id);
-    expect(await service().settleRefunds(0)).toEqual({ requested: 0, failed: 0 });
+    expect((await drained()).types()).toEqual(["order.rejected", "order.refunded"]);
+    expect(await unpublished()).toBe(0);
   });
 
   it("a customer cancelling after payment asks for the refund; cancelling before any payment is just CANCELLED", async () => {
     const afterPay = await paid();
     await request(app).post(`/orders/${afterPay}/accept`).set(owner).send({});
-    bus.published = [];
+    (await drained()).published = [];
     const cancelled = await request(app).post(`/orders/${afterPay}/cancel`).set(as(alice)).send({ reason: "changed my mind" });
     expect(cancelled.body.data.order.status).toBe("REFUND_PENDING");
     expect(trail(cancelled.body.data.order).slice(-2)).toEqual(["CANCELLED:CUSTOMER", "REFUND_PENDING:SYSTEM"]);
-    expect(bus.of("order.cancelled")).toEqual([{ orderId: afterPay, customerId: alice, restaurantId: r1, paymentId: paymentOf(afterPay), actor: "CUSTOMER", reason: "changed my mind" }]);
+    expect((await drained()).of("order.cancelled")).toEqual([{ orderId: afterPay, customerId: alice, restaurantId: r1, paymentId: paymentOf(afterPay), actor: "CUSTOMER", reason: "changed my mind" }]);
     await refundedByEvent(afterPay);
     expect(trail(await read(afterPay)).slice(-3)).toEqual(["CANCELLED:CUSTOMER", "REFUND_PENDING:SYSTEM", "REFUNDED:SYSTEM"]);
 
     const beforePay = await place();
     const plain = await request(app).post(`/orders/${beforePay}/cancel`).set(as(alice)).send({});
     expect(plain.body.data.order).toMatchObject({ status: "CANCELLED", paymentId: null, version: 1 });
-    expect(bus.of("order.cancelled").at(-1)).toMatchObject({ orderId: beforePay, paymentId: null });
+    expect((await drained()).of("order.cancelled").at(-1)).toMatchObject({ orderId: beforePay, paymentId: null });
   });
 
-  it("broker down: the order waits in REFUND_PENDING with the intent on record; the sweep publishes the request again later", async () => {
+  it("broker down: the owner's reject still answers, the request waits in the outbox, and leaves (once) when the broker is back; no sweep", async () => {
     const id = await paid();
-    bus.published = [];
+    (await drained()).published = [];
     bus.down = true;
     const res = await request(app).post(`/orders/${id}/reject`).set(owner).send({});
-    expect(res.status).toBe(200); // the owner's decision never fails because of the broker
+    expect(res.status).toBe(200); // the owner's decision never waits on the broker
     expect(res.body.data.order.status).toBe("REFUND_PENDING");
-    expect(bus.published).toEqual([]);
+    expect((await drained()).published).toEqual([]);
+    expect(await unpublished()).toBe(1);
 
-    expect(await service().settleRefunds(0)).toEqual({ requested: 1, failed: 0 }); // "requested" means tried; the publish failed quietly
-    expect(bus.published).toEqual([]);
     bus.down = false;
-    expect(await service().settleRefunds(0)).toEqual({ requested: 1, failed: 0 });
-    expect(bus.of("order.rejected")).toEqual([{ orderId: id, customerId: alice, restaurantId: r1, paymentId: paymentOf(id), actor: "RESTAURANT_OWNER", reason: "rejected by restaurant" }]);
+    expect((await drained()).of("order.rejected")).toEqual([{ orderId: id, customerId: alice, restaurantId: r1, paymentId: paymentOf(id), actor: "RESTAURANT_OWNER", reason: "rejected by restaurant" }]);
+    expect(await unpublished()).toBe(0);
+    expect((await drained()).types()).toEqual(["order.rejected"]); // one row, published once
     expect((await read(id)).status).toBe("REFUND_PENDING");
 
     await refundedByEvent(id);
-    expect((await read(id))).toMatchObject({ status: "REFUNDED", version: 5 });
-    expect(await service().settleRefunds(0)).toEqual({ requested: 0, failed: 0 });
+    expect(await read(id)).toMatchObject({ status: "REFUNDED", version: 5 });
   });
 
-  it("the sweep leaves fresh requests alone (olderThan), and re-asks for old ones", async () => {
-    const id = await paid();
+  it("the outbox keeps one order's facts in the order they were written, however long the relay was away", async () => {
+    const id = await place();
+    await paidByEvents(id);
     await request(app).post(`/orders/${id}/reject`).set(owner).send({});
-    bus.published = [];
-    expect(await service().settleRefunds(60_000)).toEqual({ requested: 0, failed: 0 }); // just asked; payment-service is probably on it
-    await aged(id);
-    expect(await service().settleRefunds(60_000)).toEqual({ requested: 1, failed: 0 });
-    expect(bus.types()).toEqual(["order.rejected"]);
+    await refundedByEvent(id);
+    expect(await unpublished()).toBe(4);
+    expect((await drained()).types()).toEqual(["order.created", "order.paid", "order.rejected", "order.refunded"]);
+    expect(new Set(bus.published.map((e) => e.key))).toEqual(new Set([id]));
+    const rows = await db.outboxEvent.findMany({ orderBy: { id: "asc" } });
+    expect(rows.map((r) => r.publishedAt !== null)).toEqual([true, true, true, true]);
+    expect(rows.map((r) => r.eventId)).toEqual(bus.published.map((e) => e.id));
+  });
+
+  it("the acceptance timeout rejects with the refund request in the same transaction", async () => {
+    const id = await paid();
+    await db.order.update({ where: { id }, data: { updatedAt: new Date(Date.now() - 120_000) } });
+    (await drained()).published = [];
+    expect(await service().rejectUnaccepted(new Date(Date.now() - 60_000))).toBe(1);
+    expect(trail(await read(id)).slice(-2)).toEqual(["REJECTED:SYSTEM", "REFUND_PENDING:SYSTEM"]);
+    expect((await drained()).of("order.rejected")).toEqual([{ orderId: id, customerId: alice, restaurantId: r1, paymentId: paymentOf(id), actor: "SYSTEM", reason: "not accepted within the acceptance window" }]);
   });
 
   it("a charge that never succeeded closes the refund as 'nothing to refund' when payment.failed arrives for the waiting order", async () => {
@@ -675,25 +719,25 @@ describe("compensation: the refund after a reject or a cancel (5.6, by event sin
     await heard("payment.initiated", paymentRef(id));
     const cancelled = await request(app).post(`/orders/${id}/cancel`).set(as(alice)).send({});
     expect(cancelled.body.data.order.status).toBe("REFUND_PENDING");
-    bus.published = [];
+    (await drained()).published = [];
 
     await heard("payment.failed", { ...paymentRef(id), failureCode: "card_declined" }); // the PSP declined after all: no money ever moved
     const after = await read(id);
     expect(after.status).toBe("REFUNDED");
     expect(after.history.at(-1).reason).toBe("nothing to refund: the charge never succeeded");
-    expect(bus.of("order.refunded")).toEqual([{ orderId: id, customerId: alice, restaurantId: r1, paymentId: paymentOf(id), amountMinor: 0, currency: "INR", refundRef: null }]);
+    expect((await drained()).of("order.refunded")).toEqual([{ orderId: id, customerId: alice, restaurantId: r1, paymentId: paymentOf(id), amountMinor: 0, currency: "INR", refundRef: null }]);
   });
 
-  it("an intent that was never recorded (crash between the two writes, or a pre-5.6 row) is written by the sweep, or by the outcome itself", async () => {
-    const bySweep = await paid();
-    await db.order.update({ where: { id: bySweep }, data: { status: "REJECTED", version: { increment: 1 }, updatedAt: new Date(Date.now() - 60_000) } });
-    bus.published = [];
-    expect(await service().settleRefunds(0)).toEqual({ requested: 1, failed: 0 });
-    expect(trail(await read(bySweep)).at(-1)).toBe("REFUND_PENDING:SYSTEM");
-    expect(bus.of("order.rejected")[0]).toMatchObject({ orderId: bySweep, paymentId: paymentOf(bySweep), actor: "SYSTEM", reason: "rejected" }); // no REJECTED history row: SYSTEM, generic reason
+  it("an intent that was never recorded (a pre-6.5 row) is written by the late money, or by the outcome itself", async () => {
+    const byLateMoney = await paid();
+    await db.order.update({ where: { id: byLateMoney }, data: { status: "CANCELLED", version: { increment: 1 } } });
+    (await drained()).published = [];
+    await heard("payment.succeeded", { ...paymentRef(byLateMoney), providerRef: "ch_fake" }); // redelivered success finds CANCELLED: refund owed
+    expect(trail(await read(byLateMoney)).at(-1)).toBe("REFUND_PENDING:SYSTEM");
+    expect((await drained()).of("order.cancelled")[0]).toMatchObject({ orderId: byLateMoney, paymentId: paymentOf(byLateMoney), actor: "SYSTEM", reason: "cancelled" }); // no CANCELLED history row: SYSTEM, generic reason
 
     const byOutcome = await paid();
-    await db.order.update({ where: { id: byOutcome }, data: { status: "CANCELLED", version: { increment: 1 } } });
+    await db.order.update({ where: { id: byOutcome }, data: { status: "REJECTED", version: { increment: 1 } } });
     await refundedByEvent(byOutcome);
     const after = await read(byOutcome);
     expect(after.status).toBe("REFUNDED");

@@ -10,7 +10,6 @@ import {
   type HealthCheck,
   type IdempotencyOptions,
 } from "@foodflow/common";
-import type { EventPublisher } from "@foodflow/kafka";
 import type { Db } from "./db.js";
 import { IdempotencyRepository } from "./idempotency/idempotency-repository.js";
 import { OrderChargeRepository } from "./orders/order-charge-repository.js";
@@ -23,21 +22,20 @@ export interface AppDeps {
   logger: Logger;
   db: Db;
   psp: PaymentProvider;
-  /** Where payment events go (6.3). Tests pass a recorder; server.ts the Kafka producer. */
-  events: EventPublisher;
+  // No event publisher (6.5): payment facts are written to the outbox inside
+  // the repository's transactions; the relay in server.ts publishes them.
   idempotency: IdempotencyOptions;
-  /** Supplied by server.ts so the consumer and the outcome sweep share the instance; tests let createApp build one. */
+  /** Supplied by server.ts so the consumer shares the instance; tests let createApp build one. */
   service?: PaymentService;
   readinessChecks?: Record<string, HealthCheck>;
   version?: string;
 }
 
-export function buildService(deps: Pick<AppDeps, "db" | "psp" | "events" | "logger">): PaymentService {
+export function buildService(deps: Pick<AppDeps, "db" | "psp" | "logger">): PaymentService {
   return new PaymentService({
     payments: new PaymentRepository(deps.db),
     charges: new OrderChargeRepository(deps.db),
     psp: deps.psp,
-    events: deps.events,
     logger: deps.logger,
   });
 }

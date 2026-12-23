@@ -1,11 +1,12 @@
 import type { Server } from "node:http";
 import { TOPIC_PARTITIONS, TOPICS } from "@foodflow/event-contracts";
-import { createKafka, EventConsumer, EventProducer } from "@foodflow/kafka";
+import { createKafka, EventConsumer, EventProducer, OutboxRelay } from "@foodflow/kafka";
 import { createLogger } from "@foodflow/logger";
 import { buildService, createApp } from "./app.js";
 import { loadConfig } from "./config.js";
 import { createDb, pingDb } from "./db.js";
 import { orderEventHandler } from "./events/order-consumer.js";
+import { PrismaOutboxStore } from "./events/outbox.js";
 import { IdempotencyRepository } from "./idempotency/idempotency-repository.js";
 import { OrderChargeRepository } from "./orders/order-charge-repository.js";
 import { MockPsp } from "./psp/mock-psp.js";
@@ -20,19 +21,18 @@ async function main(): Promise<void> {
   // The only provider so far. A real one is another class behind the same interface, chosen here by PSP_PROVIDER.
   const psp = env.PSP_PROVIDER === "mock" ? new MockPsp(logger) : ((): never => { throw new Error(`unknown PSP_PROVIDER ${env.PSP_PROVIDER as string}`); })();
 
-  // One Kafka handle, one producer, one consumer group (6.3). The producer is
-  // connected before we listen: a request that cannot publish answers 503,
-  // but a service that cannot even reach the broker at boot should say so now.
+  // One Kafka handle, one producer (used only by the outbox relay since 6.5),
+  // one consumer group (6.3). A request never publishes and never answers 503
+  // for the broker: its facts are in the outbox, committed with the payment.
   const kafka = createKafka({ clientId: env.SERVICE_NAME, brokers: env.KAFKA_BROKERS, logger });
   const events = new EventProducer(kafka, { logger });
   await events.connect();
 
-  const service = buildService({ db, psp, events, logger });
+  const service = buildService({ db, psp, logger });
   const app = createApp({
     logger,
     db,
     psp,
-    events,
     service,
     idempotency: { ttlMs: env.IDEMPOTENCY_TTL_HOURS * 3_600_000, leaseMs: env.IDEMPOTENCY_LEASE_MS },
     version: process.env["APP_VERSION"] ?? "dev",
@@ -58,6 +58,11 @@ async function main(): Promise<void> {
   const consumer = new EventConsumer(kafka, { groupId: `${env.SERVICE_NAME}.orders`, topics: [TOPICS.orders], logger, concurrency: TOPIC_PARTITIONS });
   await consumer.start(orderEventHandler({ charges: new OrderChargeRepository(db), service, logger }));
 
+  // The outbox relay (6.5): what the transactions wrote leaves from here,
+  // oldest first, one tick at a time per database (advisory lock; instances take turns).
+  const relay = new OutboxRelay({ store: new PrismaOutboxStore(db), publisher: events, logger, pollIntervalMs: env.OUTBOX_POLL_INTERVAL_MS });
+  relay.start();
+
   const housekeeping = new IdempotencyRepository(db, { ttlMs: 0, leaseMs: 0 });
   const sweep = setInterval(() => {
     housekeeping
@@ -69,19 +74,8 @@ async function main(): Promise<void> {
   }, 10 * 60_000);
   sweep.unref();
 
-  // The outcome sweep (6.3): settled payments whose payment.succeeded /
-  // payment.failed never left (broker down after the charge, crash before the
-  // mark) are published now. Same one-instance caveat as every sweep; 6.5's
-  // outbox replaces it with the general mechanism.
-  const outcomes = setInterval(() => {
-    service
-      .publishUnpublishedOutcomes(new Date(Date.now() - env.OUTCOME_SWEEP_INTERVAL_MS / 3))
-      .then((published) => {
-        if (published > 0) logger.info({ published }, "outcome sweep published late outcomes");
-      })
-      .catch((err: unknown) => logger.warn({ err }, "outcome sweep failed"));
-  }, env.OUTCOME_SWEEP_INTERVAL_MS);
-  outcomes.unref();
+  // No outcome sweep any more (6.5): the outcome is in the outbox in the
+  // same transaction that recorded it; "settled but never told" cannot exist.
 
   const shutdown = (signal: NodeJS.Signals): void => {
     if (state.shuttingDown) return;
@@ -107,6 +101,7 @@ async function main(): Promise<void> {
             server.close((err) => (err ? reject(err) : resolve()));
           }),
       )
+      .then(() => relay.stop())
       .then(() => events.disconnect())
       .then(() => db.$disconnect())
       .then(() => {

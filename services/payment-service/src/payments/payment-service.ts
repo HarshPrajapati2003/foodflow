@@ -1,6 +1,5 @@
-import { AppError, type CallContext, ConflictError, NotFoundError, ServiceUnavailableError } from "@foodflow/common";
+import { AppError, type CallContext, ConflictError, NotFoundError } from "@foodflow/common";
 import { createEvent, type FoodFlowEvent } from "@foodflow/event-contracts";
-import type { EventPublisher } from "@foodflow/kafka";
 import type { Logger } from "@foodflow/logger";
 import type { OrderChargeRepository } from "../orders/order-charge-repository.js";
 import { type PaymentProvider, PspUnavailableError } from "../psp/provider.js";
@@ -11,7 +10,6 @@ export interface PaymentServiceDeps {
   payments: PaymentRepository;
   charges: OrderChargeRepository;
   psp: PaymentProvider;
-  events: EventPublisher;
   logger: Logger;
 }
 
@@ -24,32 +22,26 @@ const ORDER_STATUS_OF: Record<Exclude<PaymentRecord["status"], "INITIATED">, str
  * Paying for an order, as a sequence that can be RESUMED from any step:
  *
  *   1. read the order from OUR projection (amount, owner, status)  - no side effect, no network
- *   2. find-or-create the payment row                              - unique order_id
- *   3. publish payment.initiated                                   - order-service attaches our id
- *   4. charge the PSP with our payment id as its key               - idempotent at the PSP
- *   5. record the answer                                           - compare-and-set
- *   6. publish payment.succeeded / payment.failed, mark published  - order-service moves to PAID / PAYMENT_FAILED
+ *   2. find-or-create the payment row  + payment.initiated          - unique order_id; the fact in the same transaction
+ *   3. charge the PSP with our payment id as its key                - idempotent at the PSP
+ *   4. record the answer  + payment.succeeded / payment.failed     - compare-and-set; the fact in the same transaction
  *
- * 6.3 changed steps 1, 3 and 6 from HTTP calls into a projection and events.
- * What that bought: this request no longer waits on order-service or fails
- * when it is down; what it costs: the order learns the outcome a few
- * milliseconds after the customer does, and an order placed a moment ago may
- * not be in the projection yet (409 ORDER_NOT_READY, retry). A crash, timeout
- * or 503 anywhere still leaves the row saying how far we got, and the next
- * attempt continues from there.
+ * 6.3 turned the questions and answers into a projection and events; 6.5
+ * moved the events INTO the transactions (the outbox): this request never
+ * talks to the broker, never answers 503 for it, and a crash anywhere
+ * leaves a row that says how far we got AND outbox rows that say what the
+ * world is still owed. The relay publishes them; the next attempt resumes.
  */
 export class PaymentService {
   private readonly payments: PaymentRepository;
   private readonly charges: OrderChargeRepository;
   private readonly psp: PaymentProvider;
-  private readonly events: EventPublisher;
   private readonly logger: Logger;
 
   constructor(deps: PaymentServiceDeps) {
     this.payments = deps.payments;
     this.charges = deps.charges;
     this.psp = deps.psp;
-    this.events = deps.events;
     this.logger = deps.logger;
   }
 
@@ -65,21 +57,15 @@ export class PaymentService {
     // The payment row outranks the projection: a settled payment is the truth
     // about this order's money even if order.paid has not been heard yet.
     const existing = await this.payments.findByOrder(order.orderId);
-    if (existing && existing.status !== "INITIATED" && existing.orderNotifiedAt !== null) {
-      throw this.notPayable(order.orderId, ORDER_STATUS_OF[existing.status], existing.id);
-    }
+    if (existing && existing.status !== "INITIATED") throw this.notPayable(order.orderId, ORDER_STATUS_OF[existing.status], existing.id);
     if (!PAYABLE.has(order.status)) throw this.notPayable(order.orderId, order.status);
 
     let payment =
       existing ??
-      (await this.payments.findOrCreate({
-        orderId: order.orderId,
-        customerId: customer.id,
-        amountMinor: order.amountMinor,
-        currency: order.currency,
-        paymentMethod: input.paymentMethod,
-        provider: this.psp.name,
-      }));
+      (await this.payments.findOrCreate(
+        { orderId: order.orderId, customerId: customer.id, amountMinor: order.amountMinor, currency: order.currency, paymentMethod: input.paymentMethod, provider: this.psp.name },
+        (created) => [createEvent("payment.initiated", { source: SOURCE, correlationId: ctx.requestId, data: this.ref(created) })],
+      ));
 
     if (payment.status === "INITIATED") {
       if (payment.paymentMethod !== input.paymentMethod) {
@@ -89,16 +75,13 @@ export class PaymentService {
           paymentMethod: payment.paymentMethod,
         });
       }
-      await this.publish(createEvent("payment.initiated", { source: SOURCE, correlationId: ctx.requestId, data: this.ref(payment) }), ctx);
       const result = await this.charge(payment, ctx);
-      payment = await this.payments.settle(payment.id, payment.version, result);
+      payment = await this.payments.settle(payment.id, payment.version, result, (settled) => [this.outcomeEvent(settled, ctx)]);
       this.logger.info(
         { paymentId: payment.id, orderId: order.orderId, status: payment.status, providerRef: payment.providerRef, failureCode: payment.failureCode, requestId: ctx.requestId },
         "payment settled",
       );
     }
-
-    if (payment.orderNotifiedAt === null) payment = await this.publishOutcome(payment, ctx);
 
     if (payment.status === "FAILED") {
       // The PSP answered "no". An answer: 402, stored under the client's key and replayed. The order becomes PAYMENT_FAILED (terminal); the customer orders again.
@@ -113,9 +96,8 @@ export class PaymentService {
 
   /**
    * The saga's compensation (5.6, reached by event since 6.3): give the money
-   * back. Idempotent BY STATE, because order-service publishes the request
-   * again until it hears the outcome:
-   *   SUCCEEDED  refund at the PSP (key refund:<id>, so twice is once), then REFUNDED
+   * back. Idempotent BY STATE, because order-service may ask again:
+   *   SUCCEEDED  refund at the PSP (key refund:<id>, so twice is once), then REFUNDED + payment.refunded in one transaction
    *   REFUNDED   the same answer again, no PSP call
    *   FAILED     nothing was taken: the payment, unchanged, is the answer
    *   INITIATED  the PSP's answer is not in yet: 409, ask again later
@@ -137,18 +119,21 @@ export class PaymentService {
       this.logger.warn({ err, paymentId: id, requestId: ctx.requestId }, "psp did not answer the refund; still SUCCEEDED, asked again later");
       throw new AppError(503, "PSP_UNAVAILABLE", "The payment provider did not answer the refund; retry in a moment", { paymentId: id });
     }
-    const refunded = await this.payments.markRefunded(payment.id, payment.version, result);
+    const refunded = await this.payments.markRefunded(payment.id, payment.version, result, (row) => [this.outcomeEvent(row, ctx)]);
     this.logger.info({ paymentId: id, orderId: payment.orderId, amountMinor: payment.amountMinor, refundRef: refunded.refundRef, requestId: ctx.requestId }, "payment refunded");
     return refunded;
   }
 
   /**
    * The reaction to order.rejected / order.cancelled with a payment attached
-   * (6.3): refund by state, then tell the world where the money stands, so
-   * order-service can close REFUND_PENDING. An unknown payment id is
+   * (6.3): refund by state, then make sure the world is told where the money
+   * stands, so order-service can close REFUND_PENDING. A fresh refund tells
+   * it inside its own transaction; an already FAILED or REFUNDED payment
+   * has its outcome announced again (order-service may have missed it, or
+   * is asking because it never got an answer). An unknown payment id is
    * order-service's data error, logged and dropped (a retry cannot fix it);
-   * an unsettled one is skipped (order-service asks again when its sweep
-   * runs, by which time the PSP has usually answered).
+   * an unsettled one is skipped (order-service asks again when the charge
+   * settles: it hears payment.succeeded and re-requests).
    */
   async settleRefund(paymentId: string, ctx: CallContext): Promise<PaymentRecord | null> {
     const payment = await this.payments.findById(paymentId);
@@ -157,33 +142,12 @@ export class PaymentService {
       return null;
     }
     if (payment.status === "INITIATED") {
-      this.logger.info({ paymentId, orderId: payment.orderId, requestId: ctx.requestId }, "refund requested but the charge is unsettled; order-service asks again");
+      this.logger.info({ paymentId, orderId: payment.orderId, requestId: ctx.requestId }, "refund requested but the charge is unsettled; order-service asks again once it settles");
       return payment;
     }
-    const settled = await this.refund(paymentId, ctx);
-    await this.publish(this.outcomeEvent(settled, ctx), ctx);
-    return settled;
-  }
-
-  /**
-   * The outcome sweep (6.3): every settled payment whose outcome was never
-   * published (the broker was down after the charge, or the process died
-   * between step 5 and step 6) gets it published now. This is a poor man's
-   * outbox: it works because the row remembers "not yet told", and 6.5
-   * generalises it for every event. Returns how many were published.
-   */
-  async publishUnpublishedOutcomes(olderThan: Date, limit = 100): Promise<number> {
-    const rows = await this.payments.findSettledUnpublished(olderThan, limit);
-    let published = 0;
-    for (const row of rows) {
-      try {
-        await this.publishOutcome(row, { requestId: `outcome-sweep:${row.id}` });
-        published += 1;
-      } catch (err) {
-        this.logger.warn({ err, paymentId: row.id, orderId: row.orderId, since: row.updatedAt }, "outcome sweep: still cannot publish, retried next round");
-      }
-    }
-    return published;
+    if (payment.status === "SUCCEEDED") return this.refund(paymentId, ctx);
+    await this.payments.announce([this.outcomeEvent(payment, ctx)]);
+    return payment;
   }
 
   async get(id: string, viewer: Viewer): Promise<PaymentRecord> {
@@ -206,7 +170,7 @@ export class PaymentService {
       return await this.psp.charge({ idempotencyKey: payment.id, amountMinor: payment.amountMinor, currency: payment.currency, paymentMethod: payment.paymentMethod }, ctx);
     } catch (err) {
       if (!(err instanceof PspUnavailableError)) throw err;
-      // Not an answer: the row stays INITIATED, the client's key is released (5xx), and the retry resumes at step 4 with the SAME PSP key.
+      // Not an answer: the row stays INITIATED, the client's key is released (5xx), and the retry resumes at step 3 with the SAME PSP key.
       this.logger.warn({ err, paymentId: payment.id, orderId: payment.orderId, requestId: ctx.requestId }, "psp did not answer; payment left INITIATED for a retry to resume");
       throw new AppError(503, "PSP_UNAVAILABLE", "The payment provider did not answer. Nothing can be charged twice: retry in a moment and this same payment resumes", {
         paymentId: payment.id,
@@ -214,12 +178,7 @@ export class PaymentService {
     }
   }
 
-  /** Step 6: the outcome goes out, then the row records that it did. Publish first: a row marked before the event exists would hide a lost event forever. */
-  private async publishOutcome(payment: PaymentRecord, ctx: CallContext): Promise<PaymentRecord> {
-    await this.publish(this.outcomeEvent(payment, ctx), ctx);
-    return this.payments.markOrderNotified(payment.id);
-  }
-
+  /** Where the money stands, as a fact: the event a settled row produces. */
   private outcomeEvent(payment: PaymentRecord, ctx: CallContext): FoodFlowEvent {
     const base = { source: SOURCE, correlationId: ctx.requestId };
     switch (payment.status) {
@@ -239,15 +198,5 @@ export class PaymentService {
 
   private ref(payment: PaymentRecord) {
     return { paymentId: payment.id, orderId: payment.orderId, customerId: payment.customerId, amountMinor: payment.amountMinor, currency: payment.currency, provider: payment.provider };
-  }
-
-  /** A publish that fails is a 503 to a waiting client and a retry for a sweep: the row already says what still has to go out. */
-  private async publish(event: FoodFlowEvent, ctx: CallContext): Promise<void> {
-    try {
-      await this.events.publish(event);
-    } catch (err) {
-      this.logger.warn({ err, eventId: event.id, type: event.type, orderId: event.key, requestId: ctx.requestId }, "could not publish; the row remembers what is owed");
-      throw new ServiceUnavailableError("kafka");
-    }
   }
 }

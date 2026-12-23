@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { createEvent } from "@foodflow/event-contracts";
 import { createDb } from "../db.js";
 import { type NewPayment, PaymentRepository } from "./payment-repository.js";
 
@@ -16,6 +17,7 @@ const input = (over: Partial<NewPayment> = {}): NewPayment => ({
 
 beforeEach(async () => {
   await db.payment.deleteMany();
+  await db.outboxEvent.deleteMany();
 });
 afterAll(async () => {
   await db.$disconnect();
@@ -42,15 +44,23 @@ describe("PaymentRepository", () => {
     expect(again).toMatchObject({ status: "FAILED", version: 1 });
   });
 
-  it("reads are ownership-scoped, admins excepted; markOrderNotified stamps and bumps", async () => {
+  it("reads are ownership-scoped, admins excepted", async () => {
     const p = await repo.findOrCreate(input());
     expect((await repo.findForViewer(p.id, customer))?.id).toBe(p.id);
     expect(await repo.findForViewer(p.id, stranger)).toBeNull();
     expect((await repo.findForViewer(p.id, admin))?.id).toBe(p.id);
     expect((await repo.findByOrderForViewer(p.orderId, customer))?.id).toBe(p.id);
     expect(await repo.findByOrderForViewer(p.orderId, stranger)).toBeNull();
-    const acked = await repo.markOrderNotified(p.id);
-    expect(acked.orderNotifiedAt).toBeInstanceOf(Date);
-    expect(acked.version).toBe(1);
+  });
+
+  it("facts ride the write: findOrCreate and settle write their events in the same transaction, a lost compare-and-set writes none (6.5)", async () => {
+    const fact = (type: "payment.initiated" | "payment.succeeded") => (p: { id: string; orderId: string; customerId: string; amountMinor: number; currency: string; provider: string }) =>
+      [createEvent(type, { source: "repo-test", data: { paymentId: p.id, orderId: p.orderId, customerId: p.customerId, amountMinor: p.amountMinor, currency: p.currency, provider: p.provider, ...(type === "payment.succeeded" ? { providerRef: "ch_1" } : {}) } })];
+    const p = await repo.findOrCreate(input(), fact("payment.initiated"));
+    await repo.findOrCreate({ ...input(), orderId: p.orderId }, fact("payment.initiated")); // lost claim: no second row, no second fact
+    const settles = await Promise.all(Array.from({ length: 4 }, () => repo.settle(p.id, 0, { outcome: "succeeded", providerRef: "ch_1" }, fact("payment.succeeded"))));
+    expect(settles.every((r) => r.status === "SUCCEEDED")).toBe(true);
+    const rows = await db.outboxEvent.findMany({ where: { key: p.orderId }, orderBy: { id: "asc" } });
+    expect(rows.map((r) => r.type)).toEqual(["payment.initiated", "payment.succeeded"]);
   });
 });

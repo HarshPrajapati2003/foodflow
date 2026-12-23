@@ -198,7 +198,8 @@ services:
       # Demo values: a real kitchen gets minutes. Short so the auto-reject can be watched.
       ACCEPT_TIMEOUT_SECONDS: 90
       ACCEPT_SWEEP_INTERVAL_MS: 15000
-      REFUND_SWEEP_INTERVAL_MS: 15000
+      # The outbox relay (6.5) publishes committed facts; this is its idle poll.
+      OUTBOX_POLL_INTERVAL_MS: 500
     expose:
       - "4006"
     depends_on:
@@ -239,7 +240,7 @@ services:
       LOG_LEVEL: info
       DATABASE_URL: postgresql://payment_svc:${SERVICE_DB_PASSWORD}@postgres:5432/payment_db
       KAFKA_BROKERS: kafka:9092
-      OUTCOME_SWEEP_INTERVAL_MS: 15000
+      OUTBOX_POLL_INTERVAL_MS: 500
       IDEMPOTENCY_TTL_HOURS: 24
       IDEMPOTENCY_LEASE_MS: 30000
       PSP_PROVIDER: mock

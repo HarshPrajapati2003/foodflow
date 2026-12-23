@@ -1489,4 +1489,78 @@ works. The drill: 6 orders on both topics (same index, predicted), 2 instances s
 through both, `docker kill` one instance with 3 orders in flight (all PAID after the rebalance), a wrong-key
 record (warned, no stall), scale back to 1.
 
+## Phase 6.5: The transactional outbox
+
+### The dual write, named
+A request that changes the database and then publishes to Kafka does two writes that cannot be one. Whatever
+order you pick, there is a moment where one has happened and the other has not, and a crash in that moment
+leaves a lie: an order that exists and that nobody will ever charge (6.3's drill), or an event about an order
+that rolled back. Retries, sweeps and deadlines only move the moment; they do not remove it.
+
+### Make the second write a database write
+The outbox pattern turns the publish into an INSERT: the event goes into an `outbox` table in the same
+transaction as the order. Now there is one write, and it is atomic. Something else, the relay, reads that
+table later and does the Kafka write, and if it crashes it simply reads the table again. "Committed" and
+"will be heard" have become the same fact. In code this is a `facts` callback on the repository's
+transactions: build the events from the row as committed, insert them, commit everything.
+
+### Why the facts come from the committed row
+The event is built from what the transaction wrote (the created order, the transitioned status), not from
+what the caller thought it was writing. A reject that lost its compare-and-set throws before any fact is
+built; a checkout whose idempotency lease was taken over rolls back its fact with its order (there is a
+test for exactly that). The history row, the status and the event cannot disagree.
+
+### One tick at a time per database, and why
+Two instances polling the same table would both publish the same rows (harmless, at-least-once) but could
+also publish them in a different order (one order's "paid" after its "refunded"). The relay therefore runs
+its tick inside a transaction that first takes a Postgres advisory lock. Whichever instance's tick gets it
+does that batch; a tick that collides gets `false` at once and skips. The lock lasts one tick, so with two
+instances they simply take turns, and when one dies its lock dies with its connection: no leader, no
+heartbeat, nothing to take over. (A long-lived leader lease would need all three.) ADR-011 sketched
+`FOR UPDATE SKIP LOCKED` instead; that allows N relays in parallel but lets a skipped row be overtaken, so
+ordering loses.
+
+### Order, failure and poison
+The relay reads the oldest unpublished rows, publishes one by one, and STOPS at the first failure: the row
+behind the failed one may be about the same order, and publishing it first would reorder that order's
+story. The rest waits for the next tick. A row that does not even parse as an event (which would mean a bug
+in our own write) is logged at error and skipped, because an outbox that halts forever on one row halts
+every fact behind it. Marks are written after the publish, so a crash in between republishes with the same
+event ids: at-least-once, which 6.6's inbox turns into effectively-once.
+
+### What the request path lost and gained
+Requests no longer talk to the broker. Checkout with Kafka down answers in milliseconds, not after a 10 s
+deadline; payment-service never answers 503 for the broker; both services' constructors lost their
+`EventPublisher`. A fact gains up to one poll interval (500 ms) on its way out. Both sweeps are gone,
+together with the columns and queries that fed them, because the thing they approximated is now exact.
+The reject/cancel compensation became one transaction with two history rows, so the "crash between the
+two writes" case the sweep used to heal cannot happen.
+
+### Seeing it
+`select type, key, published_at from outbox order by id desc limit 5` in `order_db` or `payment_db` shows the
+facts with their publish time. Stop Kafka and place an order: the row has `published_at` NULL and the
+relay logs "outbox publish failed; the rest of the batch waits in order". Start Kafka: the row is marked
+within a tick and payments hears the order. Restart order-service while Kafka is down (the 6.3 loss
+scenario): the row is still there when it comes back, and the order is payable. Scale order-service to 2:
+both log "outbox relay active" and share the work in turns; kill one and nothing changes for the other.
+
+### What the drill found on the consuming side
+One run of the drill left an order CREATED for two minutes after Kafka came back, although payment-service's
+outbox had drained in 13 s. The facts were on the topic; order-service was not reading. Its log had
+"consumer crashed" with `restart: false`: kafkajs restarts a crashed consumer only for errors it calls
+retriable, and a broker restart can surface a non-retriable one ("Failed to find group coordinator", because
+the group's coordinator moved while the broker was down). Then the consumer stays stopped for the life of the
+process while HTTP keeps answering and `/health/live` keeps passing. The outbox cannot help with that: it
+guarantees the fact leaves, not that the other side listens. So `EventConsumer` now treats that CRASH as its
+own job: reconnect, resubscribe, rerun, with backoff 1 s, 2 s, 4 s up to 30 s, until `stop()`. Offsets live in
+the broker, so the revived consumer continues where the dead one stopped. The lesson generalises: a library's
+"I give up" is a signal to you, not the end of the story, and a process whose consumer is dead is not healthy
+(a readiness check that includes the consumer is an exercise below).
+
+### Testing the outbox without a broker
+The services' tests tick the real `OutboxRelay` against the real test-database table into an in-memory
+recorder (`drained()`). A test asserts what the table holds and what left it, in order, including "broker
+down: rows stay, relay fails, broker back: rows leave once". The relay's own rules (order, stop at
+failure, lease, poison, prune, start/stop) are tested in @foodflow/kafka against an in-memory store.
+
 *(entries continue as we build)*

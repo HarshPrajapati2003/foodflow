@@ -3,17 +3,19 @@ import request from "supertest";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createLogger } from "@foodflow/logger";
 import { createEvent, type EventData, type EventType, type FoodFlowEvent } from "@foodflow/event-contracts";
-import type { EventPublisher, PublishReceipt } from "@foodflow/kafka";
+import { type EventPublisher, OutboxRelay, type PublishReceipt } from "@foodflow/kafka";
 import { buildService, createApp } from "./app.js";
 import { createDb } from "./db.js";
 import { applyOrderEvent } from "./events/order-consumer.js";
+import { PrismaOutboxStore } from "./events/outbox.js";
 import { OrderChargeRepository } from "./orders/order-charge-repository.js";
 import type { PaymentService } from "./payments/payment-service.js";
 import { MockPsp } from "./psp/mock-psp.js";
 
-// HTTP-level test: real app, real payment_test_db, real MockPsp. The event bus is a
-// FAKE: order events are fed straight to the consumer's handler, and what the
-// service publishes is recorded in memory.
+// HTTP-level test: real app, real payment_test_db (payments AND the outbox
+// table), real MockPsp. The broker is a FAKE: order events are fed straight to
+// the consumer's handler, and what the service wrote to the outbox is published
+// by a real OutboxRelay into an in-memory recorder when a test calls drained().
 const logger = createLogger({ serviceName: "payment-service-test", pretty: false, level: "silent" });
 const db = createDb(process.env["DATABASE_URL"] ?? "");
 let app: ReturnType<typeof createApp>;
@@ -40,6 +42,13 @@ class FakeBus implements EventPublisher {
   }
 }
 let bus: FakeBus;
+let relay: OutboxRelay;
+/** One relay tick, then the recorder: "everything committed so far has been published" (unless the broker is down). */
+const drained = async () => {
+  await relay.runOnce();
+  return bus;
+};
+const unpublished = () => db.outboxEvent.count({ where: { publishedAt: null } });
 
 /** An order as order-service would announce it. */
 const orderData = (overrides: Partial<EventData<"order.created">> = {}): EventData<"order.created"> => ({
@@ -71,14 +80,16 @@ const settle = () => new Promise((r) => setTimeout(r, 50)); // the middleware fi
 beforeAll(() => {
   psp = new MockPsp();
   bus = new FakeBus();
-  service = buildService({ db, psp, events: bus, logger });
+  relay = new OutboxRelay({ store: new PrismaOutboxStore(db), publisher: bus, logger });
+  service = buildService({ db, psp, logger });
   charges = new OrderChargeRepository(db);
-  app = createApp({ logger, db, psp, events: bus, service, idempotency: { ttlMs: 60_000, leaseMs: 5_000 } });
+  app = createApp({ logger, db, psp, service, idempotency: { ttlMs: 60_000, leaseMs: 5_000 } });
 });
 beforeEach(async () => {
   await db.payment.deleteMany();
   await db.orderCharge.deleteMany();
   await db.idempotencyKey.deleteMany();
+  await db.outboxEvent.deleteMany();
   bus.published = [];
   bus.down = false;
   psp.stats.calls = 0;
@@ -99,7 +110,7 @@ describe("POST /payments", () => {
     expect((await request(app).post("/payments").set(idem()).set(as(alice)).send({ orderId: order.orderId, paymentMethod: "visa" })).status).toBe(400);
     expect(await db.payment.count()).toBe(0);
     expect(psp.stats.calls).toBe(0);
-    expect(bus.published).toEqual([]);
+    expect((await drained()).published).toEqual([]);
   });
 
   it("charges the projection's total once and publishes initiated then succeeded, keyed by the order; a retry replays", async () => {
@@ -108,12 +119,11 @@ describe("POST /payments", () => {
     const res = await pay(order.orderId, "pm_card_ok", key);
     expect(res.status).toBe(201);
     const payment = res.body.data.payment;
-    expect(payment).toMatchObject({ orderId: order.orderId, customerId: alice, amountMinor: 27900, currency: "INR", paymentMethod: "pm_card_ok", status: "SUCCEEDED", provider: "mock", failureCode: null, version: 2 });
+    expect(payment).toMatchObject({ orderId: order.orderId, customerId: alice, amountMinor: 27900, currency: "INR", paymentMethod: "pm_card_ok", status: "SUCCEEDED", provider: "mock", failureCode: null, version: 1 }); // one write after the claim: the settle (no "notified" bump since 6.5)
     expect(payment.providerRef).toMatch(/^ch_mock_/);
-    expect(payment.orderNotifiedAt).not.toBeNull(); // the outcome has been published
-    expect(bus.types()).toEqual(["payment.initiated", "payment.succeeded"]);
-    expect(bus.published.map((e) => e.key)).toEqual([order.orderId, order.orderId]);
-    expect(bus.published[1]?.data).toMatchObject({ paymentId: payment.id, orderId: order.orderId, customerId: alice, amountMinor: 27900, currency: "INR", provider: "mock", providerRef: payment.providerRef });
+    expect((await drained()).types()).toEqual(["payment.initiated", "payment.succeeded"]);
+    expect((await drained()).published.map((e) => e.key)).toEqual([order.orderId, order.orderId]);
+    expect((await drained()).published[1]?.data).toMatchObject({ paymentId: payment.id, orderId: order.orderId, customerId: alice, amountMinor: 27900, currency: "INR", provider: "mock", providerRef: payment.providerRef });
     expect(psp.stats).toEqual({ calls: 1, charges: 1, refunds: 0 });
     expect(res.headers["cache-control"]).toBe("no-store");
 
@@ -123,7 +133,7 @@ describe("POST /payments", () => {
     expect(retry.headers["idempotency-replayed"]).toBe("true");
     expect(retry.body).toEqual(res.body);
     expect(psp.stats.calls).toBe(1);
-    expect(bus.published).toHaveLength(2);
+    expect((await drained()).published).toHaveLength(2);
 
     // A NEW attempt on a paid order: the payment row outranks the projection, which has not heard order.paid yet.
     const again = await pay(order.orderId);
@@ -141,8 +151,8 @@ describe("POST /payments", () => {
     expect(res.status).toBe(402);
     expect(res.body.error).toMatchObject({ code: "PAYMENT_DECLINED", details: { orderId: order.orderId, reason: "insufficient_funds" } });
     expect(await db.payment.findUniqueOrThrow({ where: { orderId: order.orderId } })).toMatchObject({ status: "FAILED", failureCode: "insufficient_funds" });
-    expect(bus.types()).toEqual(["payment.initiated", "payment.failed"]);
-    expect(bus.published[1]?.data).toMatchObject({ failureCode: "insufficient_funds" });
+    expect((await drained()).types()).toEqual(["payment.initiated", "payment.failed"]);
+    expect((await drained()).published[1]?.data).toMatchObject({ failureCode: "insufficient_funds" });
     await settle();
     const replayed = await pay(order.orderId, "pm_card_insufficient_funds", key);
     expect(replayed.status).toBe(402);
@@ -163,7 +173,7 @@ describe("POST /payments", () => {
     expect(cancelled.body.error).toMatchObject({ code: "ORDER_NOT_PAYABLE", details: { status: "CANCELLED" } });
     expect(await db.payment.count()).toBe(0);
     expect(psp.stats.calls).toBe(0);
-    expect(bus.published).toEqual([]);
+    expect((await drained()).published).toEqual([]);
   });
 
   it("a PSP that does not answer is 503 and nothing is stored as an answer; the retry resumes the SAME payment and charges once", async () => {
@@ -172,8 +182,8 @@ describe("POST /payments", () => {
     expect(first.status).toBe(503);
     expect(first.body.error.code).toBe("PSP_UNAVAILABLE");
     const paymentId = first.body.error.details.paymentId as string;
-    expect(await db.payment.findUniqueOrThrow({ where: { id: paymentId } })).toMatchObject({ status: "INITIATED", orderNotifiedAt: null });
-    expect(bus.types()).toEqual(["payment.initiated"]); // the order already knows which payment may take its money
+    expect(await db.payment.findUniqueOrThrow({ where: { id: paymentId } })).toMatchObject({ status: "INITIATED" });
+    expect((await drained()).types()).toEqual(["payment.initiated"]); // written with the row: the order already knows which payment may take its money
     await settle();
     expect(await db.idempotencyKey.count()).toBe(0); // 5xx: the client's key was released
 
@@ -184,40 +194,36 @@ describe("POST /payments", () => {
     const retry = await pay(order.orderId, "pm_psp_flaky");
     expect(retry.status).toBe(201);
     expect(retry.body.data.payment).toMatchObject({ id: paymentId, status: "SUCCEEDED" });
-    expect(bus.types()).toEqual(["payment.initiated", "payment.initiated", "payment.succeeded"]); // initiated twice: harmless, by state
+    expect((await drained()).types()).toEqual(["payment.initiated", "payment.succeeded"]); // the retry resumed the row: no second "initiated"
     expect(psp.stats).toEqual({ calls: 2, charges: 1, refunds: 0 });
     expect(await db.payment.count()).toBe(1);
   });
 
-  it("broker down AFTER the charge: 503, the payment is SUCCEEDED and unpublished; the retry only publishes, and so would the sweep", async () => {
+  it("broker down: 201 all the same; initiated and the outcome wait in the outbox in order and leave when the broker is back (6.5)", async () => {
     const order = await placed();
-    // Make the second publish (the outcome) fail: initiated goes out, then the broker "dies".
-    const realPublish = bus.publish.bind(bus);
-    bus.publish = async (e) => {
-      if (e.type !== "payment.initiated") throw new Error("broker unreachable");
-      return realPublish(e);
-    };
+    bus.down = true;
     const first = await pay(order.orderId);
-    expect(first.status).toBe(503);
-    expect(first.body.error.details.dependency).toBe("kafka");
-    const row = await db.payment.findUniqueOrThrow({ where: { orderId: order.orderId } });
-    expect(row).toMatchObject({ status: "SUCCEEDED", orderNotifiedAt: null }); // money taken; the world does not know yet
-    expect(bus.types()).toEqual(["payment.initiated"]);
+    expect(first.status).toBe(201); // the request never talks to the broker
+    expect(first.body.data.payment.status).toBe("SUCCEEDED");
+    expect((await drained()).published).toEqual([]);
+    expect(await unpublished()).toBe(2);
+    const rows = await db.outboxEvent.findMany({ orderBy: { id: "asc" } });
+    expect(rows.map((r) => [r.type, r.key])).toEqual([["payment.initiated", order.orderId], ["payment.succeeded", order.orderId]]);
 
-    bus.publish = realPublish;
-    const retry = await pay(order.orderId);
-    expect(retry.status).toBe(201);
-    expect(retry.body.data.payment).toMatchObject({ id: row.id, status: "SUCCEEDED" });
-    expect(retry.body.data.payment.orderNotifiedAt).not.toBeNull();
-    expect(bus.types()).toEqual(["payment.initiated", "payment.succeeded"]); // the retry skipped initiated and the PSP
+    bus.down = false;
+    expect((await drained()).types()).toEqual(["payment.initiated", "payment.succeeded"]);
+    expect(bus.published.map((e) => e.id)).toEqual(rows.map((r) => r.eventId));
+    expect(await unpublished()).toBe(0);
     expect(psp.stats).toEqual({ calls: 1, charges: 1, refunds: 0 });
+    expect((await pay(order.orderId)).body.error).toMatchObject({ code: "ORDER_NOT_PAYABLE", details: { status: "PAID" } });
+  });
 
-    // The same gap, healed by the sweep instead of by a retry.
-    await db.payment.update({ where: { id: row.id }, data: { orderNotifiedAt: null, updatedAt: new Date(Date.now() - 60_000) } });
-    expect(await service.publishUnpublishedOutcomes(new Date(Date.now() - 5_000))).toBe(1);
-    expect(bus.types().at(-1)).toBe("payment.succeeded");
-    expect((await db.payment.findUniqueOrThrow({ where: { id: row.id } })).orderNotifiedAt).not.toBeNull();
-    expect(await service.publishUnpublishedOutcomes(new Date())).toBe(0);
+  it("a claim that loses the unique order_id race writes no 'initiated': the outbox row rolled back with the INSERT", async () => {
+    const order = await placed();
+    await Promise.all([pay(order.orderId), pay(order.orderId)]);
+    expect(await db.payment.count()).toBe(1);
+    const initiated = (await drained()).published.filter((e) => e.type === "payment.initiated");
+    expect(initiated).toHaveLength(1);
   });
 
   it("six concurrent attempts with different keys: one payment, one charge; latecomers are told the order is paid", async () => {
@@ -230,7 +236,7 @@ describe("POST /payments", () => {
     expect(new Set(results.filter((r) => r.status === 201).map((r) => r.body.data.payment.id)).size).toBe(1);
     expect(await db.payment.count()).toBe(1);
     expect(psp.stats.charges).toBe(1);
-    expect(bus.published.filter((e) => e.type === "payment.succeeded").length).toBeGreaterThanOrEqual(1);
+    expect((await drained()).published.filter((e) => e.type === "payment.succeeded").length).toBeGreaterThanOrEqual(1);
   });
 });
 
@@ -261,18 +267,18 @@ describe("the order-event consumer: projection and refunds (6.3)", () => {
   it("order.rejected with a payment attached refunds it once at the PSP and publishes payment.refunded; a repeat republishes without a second refund", async () => {
     const order = await placed();
     const id = (await pay(order.orderId)).body.data.payment.id as string;
-    bus.published = [];
+    (await drained()).published = [];
     const rejected = { ...ref(order), paymentId: id, actor: "RESTAURANT_OWNER" as const, reason: "kitchen closed" };
     await heard("order.rejected", rejected);
     const payment = await db.payment.findUniqueOrThrow({ where: { id } });
-    expect(payment).toMatchObject({ status: "REFUNDED", version: 3 });
+    expect(payment).toMatchObject({ status: "REFUNDED", version: 2 });
     expect(payment.refundRef).toMatch(/^re_mock_/);
     expect((await charges.find(order.orderId))?.status).toBe("REJECTED");
-    expect(bus.types()).toEqual(["payment.refunded"]);
-    expect(bus.published[0]?.data).toMatchObject({ paymentId: id, orderId: order.orderId, amountMinor: 27900, refundRef: payment.refundRef });
+    expect((await drained()).types()).toEqual(["payment.refunded"]);
+    expect((await drained()).published[0]?.data).toMatchObject({ paymentId: id, orderId: order.orderId, amountMinor: 27900, refundRef: payment.refundRef });
 
     await heard("order.rejected", rejected); // order-service asks again (it never heard, or the sweep is early)
-    expect(bus.types()).toEqual(["payment.refunded", "payment.refunded"]);
+    expect((await drained()).types()).toEqual(["payment.refunded", "payment.refunded"]);
     expect(psp.stats.refunds).toBe(1);
     expect((await request(app).get(`/payments/${id}`).set(as(alice))).body.data.payment.status).toBe("REFUNDED");
   });
@@ -281,33 +287,33 @@ describe("the order-event consumer: projection and refunds (6.3)", () => {
     const declined = await placed();
     await pay(declined.orderId, "pm_card_declined");
     const failedId = (await db.payment.findUniqueOrThrow({ where: { orderId: declined.orderId } })).id;
-    bus.published = [];
+    (await drained()).published = [];
     await heard("order.cancelled", { ...ref(declined), paymentId: failedId, actor: "CUSTOMER", reason: "x" });
-    expect(bus.types()).toEqual(["payment.failed"]);
+    expect((await drained()).types()).toEqual(["payment.failed"]);
 
     const stuck = await placed();
     const unsettled = (await pay(stuck.orderId, "pm_psp_unavailable")).body.error.details.paymentId as string;
-    bus.published = [];
+    (await drained()).published = [];
     await heard("order.cancelled", { ...ref(stuck), paymentId: unsettled, actor: "CUSTOMER", reason: "x" });
-    expect(bus.published).toEqual([]);
+    expect((await drained()).published).toEqual([]);
 
     const ghost = await placed();
     await heard("order.cancelled", { ...ref(ghost), paymentId: randomUUID(), actor: "CUSTOMER", reason: "x" }); // does not throw: a retry cannot fix it
-    expect(bus.published).toEqual([]);
+    expect((await drained()).published).toEqual([]);
     expect(psp.stats.refunds).toBe(0);
   });
 
   it("a PSP that does not answer the refund makes the handler throw (redelivery); the next delivery refunds once", async () => {
     const order = await placed();
     const id = (await pay(order.orderId, "pm_card_ok_refund_flaky")).body.data.payment.id as string;
-    bus.published = [];
+    (await drained()).published = [];
     const cancelled = { ...ref(order), paymentId: id, actor: "CUSTOMER" as const, reason: "x" };
     await expect(heard("order.cancelled", cancelled)).rejects.toMatchObject({ code: "PSP_UNAVAILABLE" });
     expect((await db.payment.findUniqueOrThrow({ where: { id } })).status).toBe("SUCCEEDED");
-    expect(bus.published).toEqual([]);
+    expect((await drained()).published).toEqual([]);
     await heard("order.cancelled", cancelled);
     expect((await db.payment.findUniqueOrThrow({ where: { id } })).status).toBe("REFUNDED");
-    expect(bus.types()).toEqual(["payment.refunded"]);
+    expect((await drained()).types()).toEqual(["payment.refunded"]);
     expect(psp.stats.refunds).toBe(1);
   });
 
@@ -317,6 +323,6 @@ describe("the order-event consumer: projection and refunds (6.3)", () => {
     expect((await charges.find(order.orderId))?.status).toBe("CANCELLED");
     await heard("order.paid", { orderId: randomUUID(), customerId: alice, restaurantId: randomUUID(), paymentId: randomUUID(), totalMinor: 1, currency: "INR" });
     expect(await db.orderCharge.count()).toBe(1);
-    expect(bus.published).toEqual([]);
+    expect((await drained()).published).toEqual([]);
   });
 });

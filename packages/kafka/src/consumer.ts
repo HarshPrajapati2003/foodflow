@@ -76,6 +76,16 @@ export type Assignment = Record<string, number[]>;
  * offset again. That is correct (nothing is lost) and dangerous (one poison
  * message halts every order that hashed to that partition). 6.7 adds the
  * retry topic and DLQ that turn "halt" into "park and continue".
+ *
+ * Crashes kafkajs gives up on: kafkajs restarts a crashed consumer only for
+ * errors it calls retriable. A broker restart can surface a non-retriable one
+ * (`KafkaJSGroupCoordinatorNotFound`, "Failed to find group coordinator",
+ * when the group's coordinator moved while the broker was down) and then
+ * kafkajs emits CRASH with restart=false and leaves the consumer stopped for
+ * the life of the process: HTTP keeps answering, /health/live keeps passing,
+ * and no event is ever read again. Seen in the 6.5 drill. So on such a crash
+ * this class reconnects, resubscribes and reruns the consumer itself, with
+ * exponential backoff, until stop() is called.
  */
 export class EventConsumer {
   private readonly consumer: Consumer;
@@ -83,6 +93,9 @@ export class EventConsumer {
   private readonly opts: EventConsumerOptions;
   private running = false;
   private current: Assignment = {};
+  private handler: EventHandler | undefined;
+  private reviveTimer: NodeJS.Timeout | undefined;
+  private reviveAttempt = 0;
 
   /**
    * What the group gave this member at the last rebalance. Partitions are
@@ -117,18 +130,17 @@ export class EventConsumer {
       );
     });
     this.consumer.on(ev.REBALANCING, ({ payload }) => this.log.info({ memberId: payload.memberId }, "group rebalancing: partitions are being reassigned"));
-    this.consumer.on(ev.CRASH, ({ payload }) => this.log.error({ err: payload.error, restart: payload.restart }, "consumer crashed"));
+    this.consumer.on(ev.CRASH, ({ payload }) => {
+      this.log.error({ err: payload.error, restart: payload.restart }, "consumer crashed");
+      if (!payload.restart) this.revive();
+    });
   }
 
   async start(handler: EventHandler): Promise<void> {
     if (this.running) throw new Error("consumer already started");
     this.running = true;
-    await this.consumer.connect();
-    await this.consumer.subscribe({ topics: [...this.opts.topics], fromBeginning: this.opts.fromBeginning ?? false });
-    await this.consumer.run({
-      partitionsConsumedConcurrently: this.opts.concurrency ?? 1,
-      eachMessage: (payload) => this.handle(payload, handler),
-    });
+    this.handler = handler;
+    await this.run();
     this.log.info({ topics: this.opts.topics }, "consumer started");
   }
 
@@ -136,8 +148,54 @@ export class EventConsumer {
     if (!this.running) return;
     this.running = false;
     this.current = {};
+    if (this.reviveTimer) {
+      clearTimeout(this.reviveTimer);
+      this.reviveTimer = undefined;
+    }
     await this.consumer.disconnect();
     this.log.info("consumer stopped");
+  }
+
+  /** connect + subscribe + run: the whole start sequence, reused by revive() after a crash kafkajs abandoned. */
+  private async run(): Promise<void> {
+    const handler = this.handler;
+    if (!handler) throw new Error("no handler");
+    await this.consumer.connect();
+    await this.consumer.subscribe({ topics: [...this.opts.topics], fromBeginning: this.opts.fromBeginning ?? false });
+    await this.consumer.run({
+      partitionsConsumedConcurrently: this.opts.concurrency ?? 1,
+      eachMessage: (payload) => this.handle(payload, handler),
+    });
+  }
+
+  /**
+   * kafkajs emitted CRASH with restart=false: it disconnected the consumer and
+   * will not try again. Try again ourselves, later, with backoff (1 s, 2 s, 4 s
+   * ... capped at 30 s), as long as nobody called stop(). The offsets are in
+   * the broker, so a revived consumer carries on where the crashed one left
+   * off; nothing is lost, only delayed.
+   */
+  private revive(): void {
+    if (!this.running || this.reviveTimer) return;
+    const delayMs = Math.min(1_000 * 2 ** this.reviveAttempt, 30_000);
+    this.reviveAttempt += 1;
+    this.current = {};
+    this.log.warn({ delayMs, attempt: this.reviveAttempt }, "kafkajs will not restart the consumer; restarting it ourselves");
+    this.reviveTimer = setTimeout(() => {
+      this.reviveTimer = undefined;
+      if (!this.running) return;
+      this.run().then(
+        () => {
+          this.reviveAttempt = 0;
+          this.log.info({ topics: this.opts.topics }, "consumer restarted after a crash kafkajs abandoned");
+        },
+        (err: unknown) => {
+          this.log.error({ err }, "consumer restart failed");
+          this.revive();
+        },
+      );
+    }, delayMs);
+    this.reviveTimer.unref();
   }
 
   private async handle({ topic, partition, message }: EachMessagePayload, handler: EventHandler): Promise<void> {

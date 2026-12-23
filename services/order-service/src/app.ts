@@ -23,7 +23,7 @@ export interface AppDeps {
   clients: OrderDeps;
   deliveryFeeMinor: number;
   idempotency: IdempotencyOptions;
-  /** Supplied by server.ts so the acceptance and refund sweeps share the instance; tests let createApp build one. */
+  /** Supplied by server.ts so the acceptance sweep shares the instance; tests let createApp build one. */
   service?: OrderService;
   readinessChecks?: Record<string, HealthCheck>;
   version?: string;

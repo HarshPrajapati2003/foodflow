@@ -659,13 +659,55 @@ delayed, never lost (drill: 3 orders during a kill, all PAID; the wait is measur
 idempotent, wasteful at scale, and on the list for the outbox (6.5). Tests can say which partition a key
 lands on without a broker (`partitionFor`).
 
+## ADR-038: The transactional outbox, polled: facts are rows in the state change's own transaction; one relay tick at a time per database under an advisory lock; sweeps retired
+
+**Context.** 6.3 published after the commit and could lose a fact (process death while the publish was
+pending, shown by the 6.3 drill) or delay a request by the publish deadline; two sweeps republished the facts
+that carried money and nothing covered `order.created`. 6.4 added a second instance per service, so every
+sweep now ran twice. ADR-011 had already named the fix: the dual write (database, then broker) cannot be
+atomic, so make the broker write a database write.
+**Decision.** (1) Each service gets an `outbox` table in its own database (BIGSERIAL id = publish order,
+unique event id, type, key, topic, the whole envelope as JSONB, published_at NULL while owed). (2) The
+repository's transactions take a `facts` callback: the events are built from the row AS COMMITTED and
+inserted in the same transaction (`create`, `transition`/`transitionAll`, `findOrCreate`, `settle`,
+`markRefunded`). A lost compare-and-set writes none; a rolled-back checkout leaves none. (3) A reject or
+cancel with money attached is now ONE transaction with two history rows (REJECTED/CANCELLED, then
+REFUND_PENDING) and the refund request: there is no instant where the order is rejected and nobody will
+ask for the money. (4) `OutboxRelay` in @foodflow/kafka polls (500 ms idle), publishes oldest first with the
+producer, stops the batch at the first failure (the next row may be the same order), marks after
+publishing (at-least-once, same event ids), skips a row that does not parse (our own bug, logged at error)
+so it cannot block the rest, prunes published rows after a day, warns when the oldest owed row is older
+than 30 s. (5) One tick at a time per database: the tick runs inside a transaction that first takes
+`pg_try_advisory_xact_lock`; an instance whose tick collides gets false and skips it, so N instances take
+turns rather than racing, and a dead instance's lock dies with its connection. No leader, no takeover. (6) Requests never touch the broker: no 10 s deadline on the request path, no 503 for the
+broker, and `EventPublisher` leaves the services' constructors. (7) The refund sweep, the outcome sweep,
+`findRefundOwed`, `findSettledUnpublished` and `markOrderNotified` are deleted; `order_notified_at` is no
+longer written and is dropped in a later contract migration (ADR-027 rules).
+**Alternatives.** `FOR UPDATE SKIP LOCKED` with N relays (ADR-011's first sketch): parallel, but a skipped
+row is overtaken by its successor and one order's facts reorder; rejected for ordering. Change data capture
+(Debezium, 6.9): no polling, lower latency, one more system to run; the table and the facts stay the same,
+only the relay is replaced. Kafka transactions: they span Kafka writes, not Postgres. A session-level
+advisory lock on a dedicated connection (a real leader): a long-lived lease with a heartbeat and a
+takeover delay; serializing ticks is simpler, self-healing, and costs only one cheap query per instance per
+poll.
+**Consequences.** A fact gains up to one poll interval (plus a relay tick) on its way out; the drill measures
+PAID after pay at about the same time as 6.3. The outbox is at-least-once: a crash between publish and mark
+republishes a batch with the same ids, which the state machines absorb today and the inbox dedupes in
+6.6. The acceptance-timeout sweep still runs on every instance (each row is a compare-and-set; harmless);
+the lease pattern is there for it when it matters. Tests observe events by ticking the real relay against
+the real table into a recorder: what a test asserts is exactly what the table holds. The drill also showed
+the other half of delivery: kafkajs leaves a consumer stopped after a crash it calls non-retriable (a broker
+restart moving the group coordinator does it), so `EventConsumer` restarts itself with backoff on such a
+crash; an outbox guarantees the fact leaves, not that anyone is listening.
+
 ## ADR-011: Transactional Outbox + idempotent consumers for at-least-once delivery
 
 **Context.** The dual-write problem: writing to PostgreSQL and publishing to Kafka cannot be made atomic directly.
 **Options.** Publish-then-write; write-then-publish; outbox (poll); outbox (CDC/Debezium); Kafka transactions.
 **Decision.** Outbox table written in the same DB transaction; a relay publishes it. Start with polling
 (`FOR UPDATE SKIP LOCKED`), upgrade to Debezium CDC in Phase 6. Consumers are idempotent via a `processed_events`
-table.
+table. (Built in 6.5 as ADR-038, with one change: an advisory-lock lease instead of SKIP LOCKED, which
+would let one order's facts overtake each other.)
 **Consequences.** Delivery guarantee is at-least-once; effectively-once is achieved by idempotent consumers.
 Exactly-once is discussed but not pursued (Kafka EOS only covers Kafka→Kafka).
 

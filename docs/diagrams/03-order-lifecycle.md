@@ -35,14 +35,15 @@ stateDiagram-v2
 Terminal states: `PAYMENT_FAILED`, `REFUNDED`, `DELIVERED`. `CANCELLED` without a payment attached is terminal
 in practice (no exit is ever taken); with one attached it always continues to `REFUND_PENDING`.
 
-## Event flow (as built in 6.3, delivery and notification still target)
+## Event flow (as built in 6.3, outbox since 6.5; delivery and notification still target)
 
 Phase 5 built this flow with synchronous HTTP calls between the services. Since 6.3 every call between
 order-service and payment-service is an event on `foodflow.orders` or `foodflow.payments`, keyed by `orderId`,
 so one order's events stay ordered on one partition; delivery and notification (`foodflow.deliveries`) are
 still to come. The charge itself is still an HTTP request from the customer (they choose how to pay);
-payment-service knows the order from its projection, fed by `order.created`. Steps 3 and 15 carry a known
-gap: the publish happens after the commit and is not guaranteed until the outbox (6.5).
+payment-service knows the order from its projection, fed by `order.created`. Since 6.5 every "publish" below
+is an outbox row written in the publisher's own transaction and sent by its relay a moment later, so the
+step and the state change cannot disagree (ADR-038).
 
 ```mermaid
 sequenceDiagram

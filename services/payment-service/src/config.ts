@@ -8,8 +8,8 @@ export const envSchema = baseEnvSchema.extend({
     .string()
     .min(1)
     .transform((s) => s.split(",").map((b) => b.trim()).filter(Boolean)),
-  /** How often settled payments whose outcome was never published are retried (6.3). */
-  OUTCOME_SWEEP_INTERVAL_MS: z.coerce.number().int().min(1_000).max(3_600_000).default(15_000),
+  /** How long the outbox relay sleeps when the outbox is empty (6.5): the latency a fact gains on its way out. */
+  OUTBOX_POLL_INTERVAL_MS: z.coerce.number().int().min(50).max(60_000).default(500),
   IDEMPOTENCY_TTL_HOURS: z.coerce.number().int().min(1).max(168).default(24),
   IDEMPOTENCY_LEASE_MS: z.coerce.number().int().min(1_000).max(300_000).default(30_000),
   /** The provider behind the PaymentProvider interface. Only the mock exists; a real one is a new adapter, not a new service. */

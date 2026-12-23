@@ -11,3 +11,4 @@ export {
 export { encodeEvent, decodeValue, decodeHeaders, HEADER, MessageCodecError } from "./codec.js";
 export { createTopics, deleteTopics, deleteGroups, partitionCounts, type TopicSpec } from "./admin.js";
 export { partitionFor } from "./partition.js";
+export { OutboxRelay, type OutboxBatch, type OutboxRelayOptions, type OutboxRow, type OutboxStore, type RelayTick } from "./outbox.js";

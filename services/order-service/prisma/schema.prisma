@@ -133,3 +133,25 @@ model IdempotencyKey {
   @@index([expiresAt])
   @@map("idempotency_keys")
 }
+
+// The transactional outbox (6.5; ADR-011 planned it, ADR-038 builds it). Every
+// event a transaction produces is INSERTED here in that same transaction and
+// published afterwards by the relay (OutboxRelay in @foodflow/kafka), oldest
+// first, one relay per database at a time. Committed state and "the world
+// will hear about it" are one atomic fact: no sweep, no "publish after commit"
+// gap. published_at NULL = still owed; the (published_at, id) index serves the
+// relay's "unpublished, oldest first" read; published rows are pruned after a
+// day. payload is the whole envelope exactly as it is published.
+model OutboxEvent {
+  id          BigInt    @id @default(autoincrement())
+  eventId     String    @unique @map("event_id") @db.Uuid
+  type        String    @db.VarChar(64)
+  key         String    @db.VarChar(64)
+  topic       String    @db.VarChar(64)
+  payload     Json      @db.JsonB
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  publishedAt DateTime? @map("published_at") @db.Timestamptz(3)
+
+  @@index([publishedAt, id])
+  @@map("outbox")
+}

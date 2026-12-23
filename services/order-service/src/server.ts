@@ -1,12 +1,13 @@
 import type { Server } from "node:http";
 import { InternalClient } from "@foodflow/common";
 import { TOPIC_PARTITIONS, TOPICS } from "@foodflow/event-contracts";
-import { createKafka, EventConsumer, EventProducer } from "@foodflow/kafka";
+import { createKafka, EventConsumer, EventProducer, OutboxRelay } from "@foodflow/kafka";
 import { createLogger, type Logger } from "@foodflow/logger";
 import { createApp } from "./app.js";
 import { type Env, loadConfig } from "./config.js";
 import { createDb, pingDb } from "./db.js";
 import { HttpAddressClient, HttpCartClient, HttpItemClient, HttpRestaurantClient } from "./dependencies/clients.js";
+import { PrismaOutboxStore } from "./events/outbox.js";
 import { paymentEventHandler } from "./events/payment-consumer.js";
 import { IdempotencyRepository } from "./idempotency/idempotency-repository.js";
 import { OrderRepository } from "./orders/order-repository.js";
@@ -32,10 +33,9 @@ async function main(): Promise<void> {
 
   const db = createDb(env.DATABASE_URL);
 
-  // One Kafka handle, one producer, one consumer group (6.3). The producer is
-  // connected before we listen: a request that cannot publish still succeeds
-  // (the fact is committed; the sweeps and 6.5's outbox carry it), but a
-  // service that cannot reach the broker at boot should say so now.
+  // One Kafka handle, one producer (used only by the outbox relay since 6.5),
+  // one consumer group (6.3). Requests never publish: they write facts into
+  // the outbox inside their transactions, and the relay below publishes them.
   const kafka = createKafka({ clientId: env.SERVICE_NAME, brokers: env.KAFKA_BROKERS, logger });
   const events = new EventProducer(kafka, { logger });
   await events.connect();
@@ -45,7 +45,6 @@ async function main(): Promise<void> {
     addresses: new HttpAddressClient(internal(env, logger, "user-service", env.USER_SERVICE_URL)),
     restaurants: new HttpRestaurantClient(internal(env, logger, "restaurant-service", env.RESTAURANT_SERVICE_URL)),
     items: new HttpItemClient(internal(env, logger, "menu-service", env.MENU_SERVICE_URL)),
-    events,
   };
   const service = new OrderService(new OrderRepository(db), clients, { deliveryFeeMinor: env.DELIVERY_FEE_MINOR }, logger);
 
@@ -80,6 +79,15 @@ async function main(): Promise<void> {
   const consumer = new EventConsumer(kafka, { groupId: `${env.SERVICE_NAME}.payments`, topics: [TOPICS.payments], logger, concurrency: TOPIC_PARTITIONS });
   await consumer.start(paymentEventHandler({ service, logger }));
 
+  // The outbox relay (6.5): polls the outbox table and publishes what the
+  // transactions wrote, oldest first, under a per-database lock so only one
+  // tick runs at a time (instances take turns; a collision skips). This is
+  // the guarantee the sweeps used to approximate: a committed fact always
+  // leaves, including after a crash or a broker outage, with no request
+  // ever waiting on the broker.
+  const relay = new OutboxRelay({ store: new PrismaOutboxStore(db), publisher: events, logger, pollIntervalMs: env.OUTBOX_POLL_INTERVAL_MS });
+  relay.start();
+
   // Expired idempotency keys are ignored on read; this just keeps the table small.
   // An interval is enough for one instance; with N instances it runs N times,
   // harmlessly (DELETE ... WHERE expires_at < now() is idempotent). Phase 11
@@ -109,21 +117,9 @@ async function main(): Promise<void> {
   }, env.ACCEPT_SWEEP_INTERVAL_MS);
   acceptance.unref();
 
-  // The refund sweep (5.6, by event since 6.3): the compensation's guarantee.
-  // Reject, cancel and the acceptance sweep publish the request inline;
-  // whatever is still owed after a while (broker down, payment-service down
-  // or the charge unsettled when it heard, a crash between the two writes)
-  // is published again here until payment.refunded closes it. Same
-  // multi-instance caveat: harmless repeats, Phase 11 makes it one job.
-  const refunds = setInterval(() => {
-    service
-      .settleRefunds(env.REFUND_SWEEP_INTERVAL_MS / 3)
-      .then(({ requested, failed }) => {
-        if (requested > 0 || failed > 0) logger.info({ requested, failed }, "refund sweep re-asked for refunds still owed");
-      })
-      .catch((err: unknown) => logger.warn({ err }, "refund sweep failed"));
-  }, env.REFUND_SWEEP_INTERVAL_MS);
-  refunds.unref();
+  // No refund sweep any more (6.5): the request for a refund is written to
+  // the outbox in the same transaction as the intent, so it cannot be owed
+  // and unpublished at the same time.
 
   const shutdown = (signal: NodeJS.Signals): void => {
     if (state.shuttingDown) return;
@@ -137,9 +133,9 @@ async function main(): Promise<void> {
     forceExit.unref();
 
     // Order matters: stop taking events (the group rebalances to the other
-    // instances), finish in-flight requests, then let go of the producer and
-    // the pool. Stopping the consumer first means no handler is mid-flight
-    // when the pool closes.
+    // instances), finish in-flight requests, let the relay finish its tick
+    // (whatever it has not published stays in the table for the next
+    // leader), then let go of the producer and the pool.
     consumer
       .stop()
       .catch((err: unknown) => logger.warn({ err }, "error stopping consumer"))
@@ -149,6 +145,7 @@ async function main(): Promise<void> {
             server.close((err) => (err ? reject(err) : resolve()));
           }),
       )
+      .then(() => relay.stop())
       .then(() => events.disconnect())
       .then(() => db.$disconnect())
       .then(() => {

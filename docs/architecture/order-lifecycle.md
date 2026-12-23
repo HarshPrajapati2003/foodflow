@@ -43,7 +43,8 @@ PAID → ACCEPTED / REJECTED by the restaurant owner and the acceptance timeout 
 are written by SYSTEM as the intent, the fact (`order.rejected` / `order.cancelled` carrying the payment id) is
 published, payment-service refunds on hearing it and publishes `payment.refunded`, and REFUND_PENDING → REFUNDED
 records the outcome (amount and refund reference, or "nothing to refund" when `payment.failed` arrives instead).
-A request still owed is republished by the refund sweep until the outcome arrives. Every state the diagram draws before the
+Since 6.5 the intent, its history rows and the request are one transaction, the request being a row in the
+outbox table that the relay publishes; no sweep remains. Every state the diagram draws before the
 kitchen (PREPARING onwards) is now reachable. Since 6.4 the ordering these edges rely on is explicit: every
 event about one order is keyed by its orderId, `foodflow.orders` and `foodflow.payments` have the same partition
 count (co-partitioned), so one consumer instance sees one order's whole story in one ordered lane even when the

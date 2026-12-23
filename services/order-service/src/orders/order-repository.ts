@@ -1,6 +1,8 @@
 import { ConflictError, type Role } from "@foodflow/common";
+import type { FoodFlowEvent } from "@foodflow/event-contracts";
 import type { AddressSnapshot } from "../dependencies/clients.js";
 import type { Db } from "../db.js";
+import { enqueue } from "../events/outbox.js";
 import type { Order, OrderItem, OrderStatus, OrderStatusHistory, Prisma } from "../generated/prisma/client.js";
 import type { ListQuery, QueueQuery } from "./schemas.js";
 
@@ -41,17 +43,33 @@ export interface IdempotentCompletion {
 
 const withChildren = { items: { orderBy: { id: "asc" as const } }, history: { orderBy: { at: "asc" as const } } };
 
+/**
+ * The events a write produces, built from the row AS COMMITTED and written to
+ * the outbox in the same transaction (6.5). A fact about an order that then
+ * rolled back cannot exist; a committed order whose fact never leaves cannot
+ * exist either.
+ */
+export type Facts = (order: OrderRecord) => FoodFlowEvent[];
+
+/** One status change inside a transition chain: compare-and-set, history row, optional columns. */
+export interface Step {
+  to: OrderStatus;
+  actor: { id: string | null; role: string };
+  reason?: string;
+  patch?: { paymentId?: string };
+}
+
 export class OrderRepository {
   constructor(private readonly db: Db) {}
 
   /**
    * Order, lines, the first history row AND the idempotency completion in ONE
    * transaction: an order without lines, lines without an order, or an order
-   * whose key does not know about it must be impossible to observe. (Phase 6
-   * adds the outbox row to this same transaction; that is the whole point of
-   * the outbox pattern, and why this method already exists.)
+   * whose key does not know about it must be impossible to observe. 6.5 adds
+   * the outbox row (order.created) to this same transaction: that is the
+   * whole point of the outbox pattern, and why this method already existed.
    */
-  create(input: NewOrder, completion?: IdempotentCompletion): Promise<OrderRecord> {
+  create(input: NewOrder, completion?: IdempotentCompletion, facts?: Facts): Promise<OrderRecord> {
     const { items, addressSnapshot, ...order } = input;
     return this.db.$transaction(async (tx) => {
       const created = await tx.order.create({
@@ -76,6 +94,7 @@ export class OrderRepository {
           throw new ConflictError("IDEMPOTENCY_LEASE_LOST", "This checkout took too long and a retry took over; ask for the order again with the same Idempotency-Key");
         }
       }
+      if (facts) await enqueue(tx, facts(created));
       return created;
     });
   }
@@ -137,31 +156,23 @@ export class OrderRepository {
    * sweep alone: a job that scans the table every few seconds is a load
    * problem the service inflicts on itself.
    */
-  findUnaccepted(cutoff: Date, limit = 100): Promise<Array<Pick<Order, "id" | "restaurantId" | "status" | "version" | "updatedAt">>> {
+  findUnaccepted(cutoff: Date, limit = 100): Promise<Array<Pick<Order, "id" | "restaurantId" | "status" | "version" | "paymentId" | "updatedAt">>> {
     return this.db.order.findMany({
       where: { status: "PAID", updatedAt: { lt: cutoff } },
       orderBy: { updatedAt: "asc" },
       take: limit,
-      select: { id: true, restaurantId: true, status: true, version: true, updatedAt: true },
+      select: { id: true, restaurantId: true, status: true, version: true, paymentId: true, updatedAt: true },
     });
   }
 
   /**
-   * Orders owed a refund (5.6): money was attached and the order will not be
-   * fulfilled. REFUND_PENDING is the normal case (the intent was recorded,
-   * the refund did not finish); REJECTED and CANCELLED with a payment are
-   * the rarer one (the intent itself was not recorded: a crash between the
-   * two writes, or orders decided before 5.6 shipped). Every row here ends
-   * in REFUNDED, so the set drains itself. Oldest first, on the same
-   * (status, updated_at) index as the acceptance sweep.
+   * A fact about an order that is already in its final state for this
+   * story (6.5): no status changes, the event alone is written, durably, and
+   * the relay publishes it. Used to ask for a refund again once the charge
+   * has settled.
    */
-  findRefundOwed(olderThan: Date, limit = 100): Promise<Array<Pick<Order, "id" | "status" | "paymentId" | "version" | "updatedAt">>> {
-    return this.db.order.findMany({
-      where: { status: { in: ["REFUND_PENDING", "REJECTED", "CANCELLED"] }, paymentId: { not: null }, updatedAt: { lt: olderThan } },
-      orderBy: { updatedAt: "asc" },
-      take: limit,
-      select: { id: true, status: true, paymentId: true, version: true, updatedAt: true },
-    });
+  announce(events: FoodFlowEvent[]): Promise<void> {
+    return enqueue(this.db, events);
   }
 
   /**
@@ -175,6 +186,8 @@ export class OrderRepository {
    * history row is written in the same transaction, so audit and state
    * cannot disagree. `patch` carries the columns a transition sets besides
    * the status (5.4: the payment id); they ride the same compare-and-set.
+   * `facts` (6.5) are the events this change produces, written to the outbox
+   * in the same transaction.
    */
   transition(
     id: string,
@@ -183,20 +196,41 @@ export class OrderRepository {
     actor: { id: string | null; role: string },
     reason?: string,
     patch: { paymentId?: string } = {},
+    facts?: Facts,
   ): Promise<OrderRecord> {
-    const { status: from, version } = expected;
+    return this.transitionAll(id, expected, [{ to, actor, ...(reason !== undefined ? { reason } : {}), patch }], facts);
+  }
+
+  /**
+   * Several status changes as ONE transaction, each with its own history row
+   * (6.5). A reject with money attached is REJECTED by the owner AND
+   * REFUND_PENDING by SYSTEM: two rows the audit trail wants, one commit, so
+   * there is no instant where the order is rejected and the refund has not
+   * been promised. The compare-and-set is on the first step; every later
+   * step follows from the version it produced.
+   */
+  transitionAll(id: string, expected: { status: OrderStatus; version: number }, steps: Step[], facts?: Facts): Promise<OrderRecord> {
+    if (steps.length === 0) throw new Error("transitionAll needs at least one step");
     return this.db.$transaction(async (tx) => {
-      const { count } = await tx.order.updateMany({
-        where: { id, status: from, version },
-        data: { status: to, version: { increment: 1 }, ...patch },
-      });
-      if (count === 0) {
-        throw new ConflictError("ORDER_MODIFIED", "The order changed while you were looking at it; refresh and try again", { expectedStatus: from, expectedVersion: version });
+      let from = expected.status;
+      let version = expected.version;
+      for (const step of steps) {
+        const { count } = await tx.order.updateMany({
+          where: { id, status: from, version },
+          data: { status: step.to, version: { increment: 1 }, ...(step.patch ?? {}) },
+        });
+        if (count === 0) {
+          throw new ConflictError("ORDER_MODIFIED", "The order changed while you were looking at it; refresh and try again", { expectedStatus: from, expectedVersion: version });
+        }
+        await tx.orderStatusHistory.create({
+          data: { orderId: id, from, to: step.to, actorId: step.actor.id, actorRole: step.actor.role, reason: step.reason ?? null },
+        });
+        from = step.to;
+        version += 1;
       }
-      await tx.orderStatusHistory.create({
-        data: { orderId: id, from, to, actorId: actor.id, actorRole: actor.role, reason: reason ?? null },
-      });
-      return tx.order.findUniqueOrThrow({ where: { id }, include: withChildren });
+      const after = await tx.order.findUniqueOrThrow({ where: { id }, include: withChildren });
+      if (facts) await enqueue(tx, facts(after));
+      return after;
     });
   }
 }

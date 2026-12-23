@@ -60,11 +60,11 @@ flowchart LR
     OS -->|GET /internal/users/:id/addresses/:id| US
     OS -->|GET /internal/restaurants/:id| RS
     OS -->|GET /internal/items/:id| MS
-    OS -.->|foodflow.orders<br/>order.created / paid / accepted /<br/>rejected / cancelled / refunded| KAFKA
+    OS -.->|foodflow.orders via the outbox relay (6.5)<br/>order.created / paid / accepted /<br/>rejected / cancelled / refunded| KAFKA
     KAFKA -.->|foodflow.payments<br/>payment.initiated / succeeded /<br/>failed / refunded| OS
     GW -->|/payments/*| PS["payment-service :4007<br/>one payment per order, refunds,<br/>mock PSP in-process, order_charges projection,<br/>consumer group payment-service.orders"]
     PS --> PG
-    PS -.->|foodflow.payments| KAFKA
+    PS -.->|foodflow.payments via the outbox relay (6.5)| KAFKA
     KAFKA -.->|foodflow.orders| PS
     TOPICS["kafka-topics job<br/>topics.sh, --if-not-exists<br/>3 partitions per topic = TOPIC_PARTITIONS (6.4)"] -.->|runs once before OS and PS start| KAFKA
     PS2["payment-service (replica)<br/>docker compose up -d --scale payment-service=2"] -.->|same group: partitions split 2+1| KAFKA
