@@ -1,4 +1,4 @@
-import type { Db } from "../db.js";
+import type { Writer } from "../events/outbox.js";
 import type { OrderCharge } from "../generated/prisma/client.js";
 
 export type OrderChargeRecord = OrderCharge;
@@ -18,7 +18,12 @@ export interface NewOrderCharge {
  * status write just writes the status again.
  */
 export class OrderChargeRepository {
-  constructor(private readonly db: Db) {}
+  constructor(private readonly db: Writer) {}
+
+  /** The same projection over a transaction someone else opened (6.6: the inbox's). */
+  bind(tx: Writer): OrderChargeRepository {
+    return new OrderChargeRepository(tx);
+  }
 
   find(orderId: string): Promise<OrderChargeRecord | null> {
     return this.db.orderCharge.findUnique({ where: { orderId } });

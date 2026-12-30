@@ -127,3 +127,18 @@ model OutboxEvent {
   @@index([publishedAt, id])
   @@map("outbox")
 }
+
+// The inbox (6.6; ADR-039): one row per event id this service has handled.
+// INSERTed by PrismaInbox.once in the same transaction as the handler's
+// effect, ON CONFLICT DO NOTHING: a redelivered event (same id) finds its row
+// and is skipped, so at-least-once delivery becomes effectively once for the
+// database. Rows older than the topic's retention (7 days) are pruned hourly.
+model ProcessedEvent {
+  eventId   String   @id @map("event_id") @db.Uuid
+  type      String   @db.VarChar(64)
+  key       String   @db.VarChar(64)
+  handledAt DateTime @default(now()) @map("handled_at") @db.Timestamptz(3)
+
+  @@index([handledAt])
+  @@map("processed_events")
+}

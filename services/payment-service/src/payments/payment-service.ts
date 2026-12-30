@@ -1,6 +1,7 @@
 import { AppError, type CallContext, ConflictError, NotFoundError } from "@foodflow/common";
 import { createEvent, type FoodFlowEvent } from "@foodflow/event-contracts";
 import type { Logger } from "@foodflow/logger";
+import type { Writer } from "../events/outbox.js";
 import type { OrderChargeRepository } from "../orders/order-charge-repository.js";
 import { type PaymentProvider, PspUnavailableError } from "../psp/provider.js";
 import type { PaymentRecord, PaymentRepository, Viewer } from "./payment-repository.js";
@@ -43,6 +44,16 @@ export class PaymentService {
     this.charges = deps.charges;
     this.psp = deps.psp;
     this.logger = deps.logger;
+  }
+
+  /**
+   * This service over a transaction someone else opened (6.6: the inbox's):
+   * a handler's reads and writes all ride it. The PSP is not transactional;
+   * its calls stay safe by their own idempotency keys (charge: the payment
+   * id; refund: refund:<payment id>).
+   */
+  within(tx: Writer): PaymentService {
+    return new PaymentService({ payments: this.payments.bind(tx), charges: this.charges.bind(tx), psp: this.psp, logger: this.logger });
   }
 
   async pay(customer: Viewer, input: PayInput, ctx: CallContext): Promise<PaymentRecord> {

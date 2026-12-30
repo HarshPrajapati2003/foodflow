@@ -35,7 +35,7 @@ stateDiagram-v2
 Terminal states: `PAYMENT_FAILED`, `REFUNDED`, `DELIVERED`. `CANCELLED` without a payment attached is terminal
 in practice (no exit is ever taken); with one attached it always continues to `REFUND_PENDING`.
 
-## Event flow (as built in 6.3, outbox since 6.5; delivery and notification still target)
+## Event flow (as built in 6.3, outbox since 6.5, inbox since 6.6; delivery and notification still target)
 
 Phase 5 built this flow with synchronous HTTP calls between the services. Since 6.3 every call between
 order-service and payment-service is an event on `foodflow.orders` or `foodflow.payments`, keyed by `orderId`,

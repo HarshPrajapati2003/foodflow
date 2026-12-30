@@ -2,6 +2,7 @@ import { AppError, type CallContext, ConflictError, NotFoundError } from "@foodf
 import { createEvent, type EventActor, type EventData, type FoodFlowEvent } from "@foodflow/event-contracts";
 import type { Logger } from "@foodflow/logger";
 import type { AddressClient, CartClient, CartLine, ItemClient, RestaurantClient } from "../dependencies/clients.js";
+import type { Writer } from "../events/outbox.js";
 import type { IdempotentCompletion, OrderRecord, OrderRepository, OrderSummary, Page, Step, Viewer } from "./order-repository.js";
 import type { OrderStatus } from "../generated/prisma/client.js";
 import type { CancelInput, CreateOrderInput, DecisionInput, ListQuery, QueueQuery } from "./schemas.js";
@@ -40,6 +41,15 @@ export class OrderService {
     private readonly opts: { deliveryFeeMinor: number },
     private readonly logger: Logger,
   ) {}
+
+  /**
+   * This service over a transaction someone else opened (6.6: the inbox's),
+   * so that everything a handler writes commits together with the
+   * processed_events row. Cheap: the repository is the only thing rebound.
+   */
+  within(tx: Writer): OrderService {
+    return new OrderService(this.orders.bind(tx), this.deps, this.opts, this.logger);
+  }
 
   async checkout(customer: Viewer, input: CreateOrderInput, ctx: CallContext, completion?: IdempotentCompletion): Promise<OrderRecord> {
     const cart = await this.deps.cart.get(customer.id, ctx);

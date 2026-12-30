@@ -6,6 +6,7 @@ import { createEvent, type EventData, type EventType, type FoodFlowEvent } from 
 import { type EventPublisher, OutboxRelay, type PublishReceipt } from "@foodflow/kafka";
 import { buildService, createApp } from "./app.js";
 import { createDb } from "./db.js";
+import { PrismaInbox } from "./events/inbox.js";
 import { applyOrderEvent } from "./events/order-consumer.js";
 import { PrismaOutboxStore } from "./events/outbox.js";
 import { OrderChargeRepository } from "./orders/order-charge-repository.js";
@@ -22,6 +23,7 @@ let app: ReturnType<typeof createApp>;
 let psp: MockPsp;
 let service: PaymentService;
 let charges: OrderChargeRepository;
+let inbox: PrismaInbox;
 
 const alice = "0193e9c0-0000-7000-8000-00000000000a";
 const bob = "0193e9c0-0000-7000-8000-00000000000b";
@@ -62,9 +64,10 @@ const orderData = (overrides: Partial<EventData<"order.created">> = {}): EventDa
   items: [{ itemId: randomUUID(), name: "Dal", priceMinor: 24900, quantity: 1, lineTotalMinor: 24900 }],
   ...overrides,
 });
-/** Feed an order event to the consumer exactly as Kafka would. */
-const heard = <T extends EventType>(type: T, data: EventData<T>) =>
-  applyOrderEvent(createEvent(type, { source: "order-service", data }), { charges, service, logger });
+/** Deliver one event object to the consumer; deliver it again to redeliver (same id). */
+const deliver = (event: FoodFlowEvent) => applyOrderEvent(event, { charges, service, inbox, logger });
+/** Feed an order event to the consumer exactly as Kafka would (a fresh id each time). */
+const heard = <T extends EventType>(type: T, data: EventData<T>) => deliver(createEvent(type, { source: "order-service", data }));
 /** order.created heard: the order is now payable. Returns its id. */
 const placed = async (overrides: Partial<EventData<"order.created">> = {}) => {
   const data = orderData(overrides);
@@ -83,6 +86,7 @@ beforeAll(() => {
   relay = new OutboxRelay({ store: new PrismaOutboxStore(db), publisher: bus, logger });
   service = buildService({ db, psp, logger });
   charges = new OrderChargeRepository(db);
+  inbox = new PrismaInbox(db);
   app = createApp({ logger, db, psp, service, idempotency: { ttlMs: 60_000, leaseMs: 5_000 } });
 });
 beforeEach(async () => {
@@ -90,6 +94,7 @@ beforeEach(async () => {
   await db.orderCharge.deleteMany();
   await db.idempotencyKey.deleteMany();
   await db.outboxEvent.deleteMany();
+  await db.processedEvent.deleteMany();
   bus.published = [];
   bus.down = false;
   psp.stats.calls = 0;
@@ -324,5 +329,59 @@ describe("the order-event consumer: projection and refunds (6.3)", () => {
     await heard("order.paid", { orderId: randomUUID(), customerId: alice, restaurantId: randomUUID(), paymentId: randomUUID(), totalMinor: 1, currency: "INR" });
     expect(await db.orderCharge.count()).toBe(1);
     expect((await drained()).published).toEqual([]);
+  });
+});
+
+describe("the inbox (6.6): a redelivered order event is handled once; its row, the projection and the refund commit together", () => {
+  const processed = () => db.processedEvent.count();
+  const rejectedEvent = (order: EventData<"order.created">, paymentId: string) =>
+    createEvent("order.rejected", { source: "order-service", data: { ...ref(order), paymentId, actor: "RESTAURANT_OWNER", reason: "kitchen closed" } });
+
+  it("the same order.rejected twice: one PSP refund, one payment.refunded; a NEW id for the same request still re-announces (6.3 kept)", async () => {
+    const order = await placed();
+    const id = (await pay(order.orderId)).body.data.payment.id as string;
+    (await drained()).published = [];
+    const ev = rejectedEvent(order, id);
+    await deliver(ev);
+    expect((await db.payment.findUniqueOrThrow({ where: { id } })).status).toBe("REFUNDED");
+    expect((await drained()).types()).toEqual(["payment.refunded"]);
+    expect(await processed()).toBe(2); // order.created + order.rejected
+
+    await deliver(ev); // redelivered: same id
+    expect((await drained()).types()).toEqual(["payment.refunded"]);
+    expect(psp.stats.refunds).toBe(1);
+    expect(await processed()).toBe(2);
+
+    await heard("order.rejected", { ...ref(order), paymentId: id, actor: "RESTAURANT_OWNER", reason: "kitchen closed" }); // a new event: order-service asking again
+    expect((await drained()).types()).toEqual(["payment.refunded", "payment.refunded"]);
+    expect(psp.stats.refunds).toBe(1);
+    expect(await processed()).toBe(3);
+  });
+
+  it("the PSP not answering the refund throws out of the handler: no inbox row, nothing recorded; the redelivery (same id) completes it once", async () => {
+    const order = await placed();
+    const id = (await pay(order.orderId, "pm_card_ok_refund_flaky")).body.data.payment.id as string;
+    (await drained()).published = [];
+    const ev = rejectedEvent(order, id);
+    await expect(deliver(ev)).rejects.toMatchObject({ code: "PSP_UNAVAILABLE" });
+    expect(await processed()).toBe(1); // only order.created
+    expect((await db.payment.findUniqueOrThrow({ where: { id } })).status).toBe("SUCCEEDED");
+    expect((await charges.find(order.orderId))?.status).toBe("CREATED"); // the status write rolled back with the inbox row
+    expect((await drained()).published).toEqual([]);
+
+    await deliver(ev);
+    expect((await db.payment.findUniqueOrThrow({ where: { id } })).status).toBe("REFUNDED");
+    expect((await charges.find(order.orderId))?.status).toBe("REJECTED");
+    expect((await drained()).types()).toEqual(["payment.refunded"]);
+    expect(psp.stats.refunds).toBe(1);
+    expect(await processed()).toBe(2);
+  });
+
+  it("two deliveries of one order.created at the same instant: one row in the projection, one in the inbox", async () => {
+    const data = orderData();
+    const ev = createEvent("order.created", { source: "order-service", data });
+    await Promise.all([deliver(ev), deliver(ev)]);
+    expect(await db.orderCharge.count()).toBe(1);
+    expect(await processed()).toBe(1);
   });
 });

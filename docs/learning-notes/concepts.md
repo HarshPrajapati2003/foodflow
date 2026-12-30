@@ -1563,4 +1563,76 @@ recorder (`drained()`). A test asserts what the table holds and what left it, in
 down: rows stay, relay fails, broker back: rows leave once". The relay's own rules (order, stop at
 failure, lease, poison, prune, start/stop) are tested in @foodflow/kafka against an in-memory store.
 
+## Phase 6.6: Idempotent consumers (the inbox)
+
+### Why "idempotent by state" was not the whole answer
+Since 6.3 every handler was safe to run twice because the order state machine says "already PAID -> do
+nothing". That is real idempotency, but it is idempotency the handler had to EARN, branch by branch, and only
+for state changes. Look at what else a handler does: payment-service answering order.rejected again
+re-announced payment.refunded (a second fact for one refund); a future handler that counts, emails or charges
+has no "already there" to check. And 6.5 made duplicates a certainty rather than an accident: the relay marks
+after publishing, the consumer commits after handling, and an operator can rewind a group. The same event id
+WILL arrive twice. The inbox makes that a non-event without asking every handler to be clever.
+
+### The inbox row, in the handler's transaction
+`processed_events(event_id primary key, type, key, handled_at)` in each consuming service's database.
+`PrismaInbox.once(event, effect)` is one transaction: `INSERT ... ON CONFLICT (event_id) DO NOTHING`; zero rows
+means "seen before", return without touching anything; one row means run the effect WITH THIS TRANSACTION'S
+CLIENT, then commit. The row and the effect are atomic. Compare the two ways that look simpler and are
+wrong: check-then-act (read the table, skip if present, do the work, insert) lets two concurrent deliveries
+both read "absent", and a crash after the work but before the insert redoes the work on redelivery; insert
+in its own transaction after the work has the same crash window. Only "same transaction" closes both.
+
+### Two deliveries at the same instant
+Two instances can receive the same event (after a rebalance the old owner may still be mid-handler while the
+new owner starts). Both INSERT the same primary key. Postgres makes the second wait on the unique index until
+the first commits, then reports a conflict: zero rows, skip. No lock you have to take, no race you have to
+think about; it is the unique constraint doing what unique constraints do. The test
+"two deliveries of one event at the same instant" runs exactly that with Promise.all.
+
+### Putting the whole reaction inside the transaction
+The hard part was not the table; it was getting a handler's every write onto the inbox's transaction. The
+repositories used to open their own `$transaction` (transitionAll, compareAndSet). Now each repository accepts
+either the pool or a transaction client (the `Writer` type from 6.5), and a private `tx()` opens a transaction
+only when it holds the pool; `bind(tx)` returns the same repository over a transaction, and
+`service.within(tx)` returns the same service over bound repositories. A consumer does
+`inbox.once(event, tx => service.within(tx).recordPayment(...))`. Prisma has no nested transactions, so a
+bound repository must never open one: that is what the `"$transaction" in this.db` check decides.
+
+### What the inbox cannot do: effects outside the database
+payment-service's order.rejected handler calls the PSP. Postgres cannot roll back a refund. It is still safe,
+because the PSP call carries its own idempotency key (refund:<paymentId>, from 5.6): a redo after a crash gets
+the SAME answer, not a second refund. The general rule: the inbox makes database effects effectively-once;
+every external effect needs its own idempotency key; the two compose when the key is derived from state that
+is inside the transaction (the payment id is). The test "the PSP not answering the refund" shows the
+composition: the handler throws, the inbox row AND the projection write roll back, the redelivery (same id)
+runs the whole thing again and the PSP replays its answer.
+
+### Retention, and why 7 days is not arbitrary
+The inbox must remember an id for as long as something can redeliver it. The furthest-back redelivery is a
+consumer-group rewind to the earliest offset, and that can only reach what the topic still holds: Kafka's
+default log retention is 7 days. So processed_events keeps 7 days and an hourly prune deletes older rows. If
+topic retention is ever raised, the inbox retention must follow, or an old replay would be "new" again.
+
+### Logical repeats are not duplicates
+A redelivery carries the SAME event id and is skipped. order-service asking for a refund again (because it
+never heard the outcome) is a NEW event with a new id, and payment-service must answer it again. The by-state
+idempotency from 6.3 handles those, unchanged: the inbox dedupes deliveries, the state machine dedupes
+intentions. Both are needed; the tests check both ("a NEW id for the same request still re-announces").
+
+### Seeing it
+`select type, key, handled_at from processed_events order by handled_at desc limit 5` in either database. Force
+a republish: `update outbox set published_at = null where event_id = '<id>'` in payment_db; within a tick the
+relay sends the same id again and order-service logs "duplicate delivery skipped by the inbox" with that id;
+the order's version does not move. Rewind a group:
+`kafka-consumer-groups.sh --group order-service.payments --topic foodflow.payments --reset-offsets
+--to-datetime <when> --execute` with the service stopped, start it, and watch one skip line per record while
+nothing in the database changes. The drill does both and compares a snapshot of every table before and after.
+
+### Testing it
+The app tests deliver the SAME event object twice (`deliver(ev)`) next to the existing "fresh id each time"
+helper (`heard`), so a redelivery and a logical repeat are different tests. The inbox is the real class over
+the real test database; a failing effect is simulated by handing `once` an effect that throws, then checking
+that no row exists and that the real delivery still works.
+
 *(entries continue as we build)*

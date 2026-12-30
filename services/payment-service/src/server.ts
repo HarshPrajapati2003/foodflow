@@ -5,6 +5,7 @@ import { createLogger } from "@foodflow/logger";
 import { buildService, createApp } from "./app.js";
 import { loadConfig } from "./config.js";
 import { createDb, pingDb } from "./db.js";
+import { INBOX_KEEP_MS, PrismaInbox } from "./events/inbox.js";
 import { orderEventHandler } from "./events/order-consumer.js";
 import { PrismaOutboxStore } from "./events/outbox.js";
 import { IdempotencyRepository } from "./idempotency/idempotency-repository.js";
@@ -56,7 +57,21 @@ async function main(): Promise<void> {
   // never delays /health/live; the handler is idempotent by state, so the
   // at-least-once delivery underneath it is safe.
   const consumer = new EventConsumer(kafka, { groupId: `${env.SERVICE_NAME}.orders`, topics: [TOPICS.orders], logger, concurrency: TOPIC_PARTITIONS });
-  await consumer.start(orderEventHandler({ charges: new OrderChargeRepository(db), service, logger }));
+  // The inbox (6.6) records each event id in the handler's own transaction:
+  // a redelivery is skipped, and by-state idempotency only covers logical repeats.
+  const inbox = new PrismaInbox(db);
+  await consumer.start(orderEventHandler({ charges: new OrderChargeRepository(db), service, inbox, logger }));
+
+  // The inbox remembers handled ids for as long as the broker can replay them (7 days); older rows go hourly.
+  const inboxPrune = setInterval(() => {
+    inbox
+      .prune(new Date(Date.now() - INBOX_KEEP_MS))
+      .then((deleted) => {
+        if (deleted > 0) logger.info({ deleted }, "processed_events pruned");
+      })
+      .catch((err: unknown) => logger.warn({ err }, "inbox prune failed"));
+  }, 60 * 60_000);
+  inboxPrune.unref();
 
   // The outbox relay (6.5): what the transactions wrote leaves from here,
   // oldest first, one tick at a time per database (advisory lock; instances take turns).

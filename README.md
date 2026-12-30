@@ -207,6 +207,14 @@ two history rows and the refund request. Try: `docker compose stop kafka`, place
 relay active" while every order still flows in order. ADR-038 has the choices. The same drill showed that kafkajs
 abandons a consumer after some broker restarts ("Failed to find group coordinator", restart=false); `EventConsumer`
 now restarts itself with backoff in that case, because a delivered fact is worth nothing to a service that stopped listening.
+6.6 is the inbox: each consuming service has a `processed_events` table, and `PrismaInbox.once` inserts the
+event id (ON CONFLICT DO NOTHING) in the same transaction as the handler's effect, so a redelivered event (relay
+republish, group rewind, crash before the offset commit) is skipped before any service method runs, and a handler
+that throws leaves no row. Repositories accept a transaction client (`bind`) and services a `within(tx)`, so the
+whole reaction rides that one transaction; PSP calls stay safe by their own idempotency keys. Rows live 7 days,
+Kafka's default retention. Try: `docker compose exec postgres psql -U postgres -d payment_db -c "update outbox set
+published_at = null where type = 'payment.succeeded' and key = '<orderId>'"` and watch order-service log
+"duplicate delivery skipped by the inbox" while the order's version stays put. ADR-039 has the choices.
 Schema changes (Phase 4.6) are forward-only Prisma migrations committed next to the code, applied by a job
 (`docker compose run --rm migrate`, image in [infrastructure/migrate/](infrastructure/migrate/)) before the
 new version starts, and checked for drift with `pnpm db:check`; see ADR-027 for the expand/contract rules.

@@ -700,6 +700,53 @@ the other half of delivery: kafkajs leaves a consumer stopped after a crash it c
 restart moving the group coordinator does it), so `EventConsumer` restarts itself with backoff on such a
 crash; an outbox guarantees the fact leaves, not that anyone is listening.
 
+## ADR-039: Idempotent consumers: the inbox row is written in the handler's own transaction
+
+**Context.** 6.5 made delivery at-least-once on purpose: the relay marks an outbox row after publishing it
+(a crash in between republishes the same event id), the consumer commits its offset after the handler (a
+crash in between redelivers), and an operator can rewind a consumer group. Until now every handler was
+"idempotent by state": the order state machine's "already there -> no-op" absorbed repeats. That holds for
+status changes, but not for everything a handler does: payment-service answering an order.rejected a second
+time re-announced payment.refunded (a second fact for one refund), and any future handler without a natural
+no-op (counting, notifying, charging) would simply do its work twice. ADR-011 planned a processed_events
+table for exactly this; 6.6 builds it.
+
+**Options.**
+1. *Rely on by-state idempotency everywhere.* Works for state machines; every other handler has to invent its
+   own, and a forgotten one is a silent double effect.
+2. *Check-then-act: read processed_events, skip if present, do the work, insert.* Two deliveries at once both
+   read "absent" and both act; a crash after the work and before the insert redoes the work.
+3. *The inbox row in the handler's transaction: INSERT ... ON CONFLICT DO NOTHING first, then the effect with
+   the same transaction client, commit both or neither.* The unique key makes the second concurrent delivery
+   wait and then conflict; a crash rolls the row back together with the half-done work.
+4. *Kafka's own exactly-once (transactions, read-process-write).* Only covers Kafka-to-Kafka; our effects
+   are Postgres rows and a PSP call.
+
+**Decision.** Option 3. `PrismaInbox.once(event, effect)` in each consuming service opens one transaction,
+inserts the event id (type and key alongside, for support queries), returns "duplicate" on 0 rows, else
+runs the effect with that transaction's client and returns "handled". To put the WHOLE reaction inside it,
+the repositories became bindable: `OrderRepository`, `PaymentRepository` and `OrderChargeRepository` accept a
+transaction client as well as the pool, open a transaction of their own only when they have the pool, and
+`service.within(tx)` hands a service a bound repository. The consumers call that inside `once`. The
+by-state idempotency stays, for LOGICAL repeats that carry a new id (payment-service announcing an outcome
+again because order-service asked again). Rows are kept 7 days, Kafka's default log retention: the inbox
+must remember at least as long as the broker can replay, or an old replay becomes "new". An hourly prune
+deletes older rows.
+
+**What the inbox does not cover.** Effects outside the database. The PSP refund a handler makes is not rolled
+back by Postgres. It is safe because the PSP call carries its own idempotency key (refund:<paymentId>, 5.6):
+a redo after a crash gets the same answer, not a second refund. Every external effect needs a key like that.
+The rule of thumb: the inbox makes database effects exactly-once; external effects are made exactly-once by
+their own keys; the two compose because the key is derived from state that is inside the transaction.
+
+**Consequences.** One extra INSERT per consumed event and a slightly longer transaction (the PSP call now
+sits inside it, with a 15 s timeout instead of Prisma's 5 s default). A redelivered event costs one
+conflicting INSERT and a log line ("duplicate delivery skipped by the inbox"). The drill rewinds both
+consumer groups to the start of the run and redelivers everything: orders, history, payments, projection
+and both outboxes are byte-for-byte unchanged, every record logged as skipped. A handler that throws (PSP
+silent) leaves no row, so the redelivery completes it once. ADR-011's "effectively once" is now built on
+both sides. 6.7 adds the retry topic and DLQ for the handler that keeps failing.
+
 ## ADR-011: Transactional Outbox + idempotent consumers for at-least-once delivery
 
 **Context.** The dual-write problem: writing to PostgreSQL and publishing to Kafka cannot be made atomic directly.
@@ -707,7 +754,8 @@ crash; an outbox guarantees the fact leaves, not that anyone is listening.
 **Decision.** Outbox table written in the same DB transaction; a relay publishes it. Start with polling
 (`FOR UPDATE SKIP LOCKED`), upgrade to Debezium CDC in Phase 6. Consumers are idempotent via a `processed_events`
 table. (Built in 6.5 as ADR-038, with one change: an advisory-lock lease instead of SKIP LOCKED, which
-would let one order's facts overtake each other.)
+would let one order's facts overtake each other. The consumer half, processed_events, built in 6.6 as
+ADR-039: the row is inserted in the handler's own transaction.)
 **Consequences.** Delivery guarantee is at-least-once; effectively-once is achieved by idempotent consumers.
 Exactly-once is discussed but not pursued (Kafka EOS only covers Kafka→Kafka).
 

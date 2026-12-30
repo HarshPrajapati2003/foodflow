@@ -7,6 +7,7 @@ import { createApp } from "./app.js";
 import { type Env, loadConfig } from "./config.js";
 import { createDb, pingDb } from "./db.js";
 import { HttpAddressClient, HttpCartClient, HttpItemClient, HttpRestaurantClient } from "./dependencies/clients.js";
+import { INBOX_KEEP_MS, PrismaInbox } from "./events/inbox.js";
 import { PrismaOutboxStore } from "./events/outbox.js";
 import { paymentEventHandler } from "./events/payment-consumer.js";
 import { IdempotencyRepository } from "./idempotency/idempotency-repository.js";
@@ -74,10 +75,12 @@ async function main(): Promise<void> {
 
   // The payment-event consumer: group "<service>.payments", one bookmark per
   // partition of foodflow.payments. Started after listen so a slow group join
-  // never delays /health/live; every handler is idempotent by state, so the
-  // at-least-once delivery underneath it is safe.
+  // never delays /health/live. Delivery is at least once; the inbox (6.6)
+  // records each event id in the handler's own transaction, so a redelivery
+  // is skipped and the by-state idempotency only has to cover logical repeats.
+  const inbox = new PrismaInbox(db);
   const consumer = new EventConsumer(kafka, { groupId: `${env.SERVICE_NAME}.payments`, topics: [TOPICS.payments], logger, concurrency: TOPIC_PARTITIONS });
-  await consumer.start(paymentEventHandler({ service, logger }));
+  await consumer.start(paymentEventHandler({ service, inbox, logger }));
 
   // The outbox relay (6.5): polls the outbox table and publishes what the
   // transactions wrote, oldest first, under a per-database lock so only one
@@ -120,6 +123,18 @@ async function main(): Promise<void> {
   // No refund sweep any more (6.5): the request for a refund is written to
   // the outbox in the same transaction as the intent, so it cannot be owed
   // and unpublished at the same time.
+
+  // The inbox remembers handled event ids for as long as the broker can
+  // replay them (7 days); older rows go hourly. Same N-instances caveat.
+  const inboxPrune = setInterval(() => {
+    inbox
+      .prune(new Date(Date.now() - INBOX_KEEP_MS))
+      .then((deleted) => {
+        if (deleted > 0) logger.info({ deleted }, "processed_events pruned");
+      })
+      .catch((err: unknown) => logger.warn({ err }, "inbox prune failed"));
+  }, 60 * 60_000);
+  inboxPrune.unref();
 
   const shutdown = (signal: NodeJS.Signals): void => {
     if (state.shuttingDown) return;

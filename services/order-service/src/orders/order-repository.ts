@@ -1,8 +1,7 @@
 import { ConflictError, type Role } from "@foodflow/common";
 import type { FoodFlowEvent } from "@foodflow/event-contracts";
 import type { AddressSnapshot } from "../dependencies/clients.js";
-import type { Db } from "../db.js";
-import { enqueue } from "../events/outbox.js";
+import { enqueue, type Writer } from "../events/outbox.js";
 import type { Order, OrderItem, OrderStatus, OrderStatusHistory, Prisma } from "../generated/prisma/client.js";
 import type { ListQuery, QueueQuery } from "./schemas.js";
 
@@ -60,7 +59,22 @@ export interface Step {
 }
 
 export class OrderRepository {
-  constructor(private readonly db: Db) {}
+  /** Over the plain client, or over a transaction someone else opened (see bind). */
+  constructor(private readonly db: Writer) {}
+
+  /**
+   * The same repository over a transaction someone else opened (6.6: the
+   * inbox's). Every write below then rides that transaction and commits with
+   * it, or not at all. A bound repository never opens a transaction of its
+   * own (Prisma has no nested ones): tx() runs the work on the client it has.
+   */
+  bind(tx: Writer): OrderRepository {
+    return new OrderRepository(tx);
+  }
+
+  private tx<T>(fn: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> {
+    return "$transaction" in this.db ? this.db.$transaction(fn) : fn(this.db);
+  }
 
   /**
    * Order, lines, the first history row AND the idempotency completion in ONE
@@ -71,7 +85,7 @@ export class OrderRepository {
    */
   create(input: NewOrder, completion?: IdempotentCompletion, facts?: Facts): Promise<OrderRecord> {
     const { items, addressSnapshot, ...order } = input;
-    return this.db.$transaction(async (tx) => {
+    return this.tx(async (tx) => {
       const created = await tx.order.create({
         data: {
           ...order,
@@ -211,7 +225,7 @@ export class OrderRepository {
    */
   transitionAll(id: string, expected: { status: OrderStatus; version: number }, steps: Step[], facts?: Facts): Promise<OrderRecord> {
     if (steps.length === 0) throw new Error("transitionAll needs at least one step");
-    return this.db.$transaction(async (tx) => {
+    return this.tx(async (tx) => {
       let from = expected.status;
       let version = expected.version;
       for (const step of steps) {

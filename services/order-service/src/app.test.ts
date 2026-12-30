@@ -6,6 +6,7 @@ import { fingerprint, ServiceUnavailableError } from "@foodflow/common";
 import { createEvent, type EventData, type EventType, type FoodFlowEvent } from "@foodflow/event-contracts";
 import { type EventPublisher, OutboxRelay, type PublishReceipt } from "@foodflow/kafka";
 import { createApp } from "./app.js";
+import { PrismaInbox } from "./events/inbox.js";
 import { PrismaOutboxStore } from "./events/outbox.js";
 import { applyPaymentEvent } from "./events/payment-consumer.js";
 import { IdempotencyRepository } from "./idempotency/idempotency-repository.js";
@@ -83,8 +84,12 @@ const drained = async () => {
 };
 const unpublished = () => db.outboxEvent.count({ where: { publishedAt: null } });
 
-/** Feed a payment event to the consumer exactly as Kafka would. */
-const heard = <T extends EventType>(type: T, data: EventData<T>) => applyPaymentEvent(createEvent(type, { source: "payment-service", data }), { service: service(), logger });
+/** The real inbox over the real processed_events table (6.6). */
+const inbox = new PrismaInbox(db);
+/** Deliver one event object to the consumer; deliver it again to redeliver (same id). */
+const deliver = (event: FoodFlowEvent) => applyPaymentEvent(event, { service: service(), inbox, logger });
+/** Feed a payment event to the consumer exactly as Kafka would (a fresh id each time). */
+const heard = <T extends EventType>(type: T, data: EventData<T>) => deliver(createEvent(type, { source: "payment-service", data }));
 const paymentOf = (orderId: string) => `0193e9c0-0000-7000-8000-${orderId.slice(-12)}`;
 const paymentRef = (orderId: string, paymentId = paymentOf(orderId)) => ({ paymentId, orderId, customerId: alice, amountMinor: 28700, currency: "INR", provider: "mock" });
 /** payment-service's two announcements for a successful charge. */
@@ -106,6 +111,7 @@ beforeEach(async () => {
   await db.order.deleteMany();
   await db.idempotencyKey.deleteMany();
   await db.outboxEvent.deleteMany();
+  await db.processedEvent.deleteMany();
   fakes.cart = { snapshot: fullCart(), cleared: [], clearFails: false };
   fakes.itemsDown = false;
   bus.published = [];
@@ -742,5 +748,67 @@ describe("compensation: the refund after a reject or a cancel (5.6, by event sin
     const after = await read(byOutcome);
     expect(after.status).toBe("REFUNDED");
     expect(trail(after).slice(-2)).toEqual(["REFUND_PENDING:SYSTEM", "REFUNDED:SYSTEM"]);
+  });
+});
+
+describe("the inbox (6.6): a redelivered event is applied once, in the handler's own transaction", () => {
+  const place = async () => (await request(app).post("/orders").set(idem()).set(as(alice)).send({ addressId: home })).body.data.order.id as string;
+  const read = async (id: string) => (await request(app).get(`/orders/${id}`).set(as(alice))).body.data.order;
+  const processed = () => db.processedEvent.count();
+  const succeeded = (id: string) => createEvent("payment.succeeded", { source: "payment-service", data: { ...paymentRef(id), providerRef: "ch_fake" } });
+
+  it("the same payment.succeeded twice: one processed_events row, one PAID history row, one order.paid fact", async () => {
+    const id = await place();
+    await heard("payment.initiated", paymentRef(id));
+    const ev = succeeded(id);
+    await deliver(ev);
+    expect(await read(id)).toMatchObject({ status: "PAID", version: 2 });
+    expect(await processed()).toBe(2); // initiated + succeeded
+
+    await deliver(ev); // redelivered: same id
+    const after = await read(id);
+    expect(after).toMatchObject({ status: "PAID", version: 2 });
+    expect(after.history.filter((h: { to: string }) => h.to === "PAID")).toHaveLength(1);
+    expect(await processed()).toBe(2);
+    expect((await drained()).of("order.paid")).toHaveLength(1);
+  });
+
+  it("two deliveries of one event at the same instant: exactly one applies (the second waits on the unique index, then conflicts)", async () => {
+    const id = await place();
+    await heard("payment.initiated", paymentRef(id));
+    const ev = succeeded(id);
+    await Promise.all([deliver(ev), deliver(ev)]);
+    expect(await read(id)).toMatchObject({ status: "PAID", version: 2 });
+    expect(await processed()).toBe(2);
+    expect((await drained()).of("order.paid")).toHaveLength(1);
+  });
+
+  it("a failing effect leaves no inbox row, so the redelivery runs it; the row and the effect commit together", async () => {
+    const id = await place();
+    await heard("payment.initiated", paymentRef(id));
+    const ev = succeeded(id);
+    await expect(inbox.once(ev, async () => { throw new Error("database hiccup"); })).rejects.toThrow("database hiccup");
+    expect(await processed()).toBe(1); // only the initiated row
+    expect((await read(id)).status).toBe("PAYMENT_PENDING");
+
+    await deliver(ev);
+    expect((await read(id)).status).toBe("PAID");
+    expect(await processed()).toBe(2);
+  });
+
+  it("a LOGICAL repeat (new id, same content) still goes through the state machine and changes nothing: 6.3's guarantee stays", async () => {
+    const id = await place();
+    await paidByEvents(id);
+    await heard("payment.succeeded", { ...paymentRef(id), providerRef: "ch_fake" }); // payment-service announcing again
+    expect(await read(id)).toMatchObject({ status: "PAID", version: 2 });
+    expect(await processed()).toBe(3); // three ids, three rows; one effect was a no-op by state
+  });
+
+  it("prune forgets only rows older than the cutoff", async () => {
+    const id = await place();
+    await paidByEvents(id);
+    await db.processedEvent.updateMany({ where: { type: "payment.initiated" }, data: { handledAt: new Date(Date.now() - 8 * 24 * 3_600_000) } });
+    expect(await inbox.prune(new Date(Date.now() - 7 * 24 * 3_600_000))).toBe(1);
+    expect(await processed()).toBe(1);
   });
 });

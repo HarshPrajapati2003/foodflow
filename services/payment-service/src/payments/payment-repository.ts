@@ -1,7 +1,6 @@
 import { ConflictError, type Role } from "@foodflow/common";
 import type { FoodFlowEvent } from "@foodflow/event-contracts";
-import type { Db } from "../db.js";
-import { enqueue } from "../events/outbox.js";
+import { enqueue, type Writer } from "../events/outbox.js";
 import { type Payment, Prisma } from "../generated/prisma/client.js";
 import type { ChargeResult, RefundResult } from "../psp/provider.js";
 
@@ -31,7 +30,24 @@ export type Facts = (payment: PaymentRecord) => FoodFlowEvent[];
 const isUniqueViolation = (err: unknown): boolean => err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002";
 
 export class PaymentRepository {
-  constructor(private readonly db: Db) {}
+  /** Over the plain client, or over a transaction someone else opened (see bind). */
+  constructor(private readonly db: Writer) {}
+
+  /**
+   * The same repository over a transaction someone else opened (6.6: the
+   * inbox's). Every write then commits with that transaction or not at all.
+   * A bound repository never opens its own (Prisma has no nested ones).
+   * Note for findOrCreate: a unique violation inside a bound transaction
+   * aborts the whole transaction (Postgres), so the P2002 fallback only
+   * works unbound; pay() is an HTTP path and is never bound.
+   */
+  bind(tx: Writer): PaymentRepository {
+    return new PaymentRepository(tx);
+  }
+
+  private tx<T>(fn: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> {
+    return "$transaction" in this.db ? this.db.$transaction(fn) : fn(this.db);
+  }
 
   /**
    * One payment per order. The INSERT is the claim; losing it (P2002 on
@@ -43,7 +59,7 @@ export class PaymentRepository {
    */
   async findOrCreate(input: NewPayment, facts?: Facts): Promise<PaymentRecord> {
     try {
-      return await this.db.$transaction(async (tx) => {
+      return await this.tx(async (tx) => {
         const created = await tx.payment.create({ data: input });
         if (facts) await enqueue(tx, facts(created));
         return created;
@@ -120,7 +136,7 @@ export class PaymentRepository {
     lostRace: (row: PaymentRecord) => boolean,
     conflictMessage: string,
   ): Promise<PaymentRecord> {
-    return this.db.$transaction(async (tx) => {
+    return this.tx(async (tx) => {
       const { count } = await tx.payment.updateMany({ where: { id, ...expected }, data });
       const row = await tx.payment.findUniqueOrThrow({ where: { id } });
       if (count === 0) {
